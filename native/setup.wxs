@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="{AB16BEA2-CC80-4C9A-942B-25911B202AC4}" Name="DJI 4G Desktop" Language="1033" Version="2.4.0" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"/>
+    <MajorUpgrade DowngradeErrorMessage="A newer version is already installed."/>
+    <MediaTemplate EmbedCab="yes"/>
+    <Icon Id="Client.ico" SourceFile="client.ico"/>
+    <Property Id="ARPPRODUCTICON" Value="Client.ico"/>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+          <Directory Id="INSTALLFOLDER" Name="DJI4G Desktop">
+            <Component Id="Client" Guid="{364337A5-68AF-4D0C-BE7D-06D5C8DD14FF}" Win64="yes">
+              <RegistryValue Root="HKCU" Key="Software\DJI4G\Install" Name="Location" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes"/>
+              <File Id="DJI4G" Name="DJI4G.exe" Source="..\build\native\DJI4G.exe"/>
+              <File Id="VoiceRoute" Name="VoiceRoute.ps1" Source="..\tools\VoiceRoute.ps1"/>
+              <RemoveFolder Id="CleanInstallFolder" On="uninstall"/>
+              <RemoveFile Id="AutoRun" Directory="StartupFolder" Name="DJI4G Desktop.lnk" On="uninstall"/>
+              <RemoveRegistryKey Id="AutoRead" Root="HKCU" Key="Software\DJI4G\Desktop" Action="removeOnUninstall"/>
+            </Component>
+          </Directory>
+      </Directory>
+      <Directory Id="StartupFolder"/>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Menu" Guid="{476956E4-C182-4308-9384-B3E17DCFEE27}" Win64="yes">
+          <RegistryValue Root="HKCU" Key="Software\DJI4G\Install" Name="Menu" Type="integer" Value="1" KeyPath="yes"/>
+          <Shortcut Id="AppShortcut" Name="DJI 4G" Target="[INSTALLFOLDER]DJI4G.exe" WorkingDirectory="INSTALLFOLDER" Icon="Client.ico"/>
+        </Component>
+      </Directory>
+    </Directory>
+    <Feature Id="Main" Title="DJI 4G Desktop" Level="1">
+      <ComponentRef Id="Client"/><ComponentRef Id="Menu"/>
+    </Feature>
+  </Product>
+</Wix>

@@ -1,0 +1,303 @@
+#pragma once
+#include "window.hpp"
+#include "benchmark.hpp"
+#include "sms_store.hpp"
+struct VoiceSession {
+    Call last;
+    bool pcm=false;
+    int queryFailures=0;
+    ULONGLONG nextCheck=0,linger=0;
+    void sync(At& at,HWND window,bool force=false){
+        auto now=GetTickCount64();
+        if(!force&&!at.stream.callEvent&&now<nextCheck)return;
+        at.stream.callEvent=false;
+        Call c;
+        try{c=calls(at.ask("AT+CLCC"));}
+        catch(const Rejected&){
+            nextCheck=now+1500;
+            if(last.status>=0&&++queryFailures>=2){
+                PostMessageW(window,wmCall,0,0);last={};linger=now+10000;
+            }else if(last.status<0&&now>=linger)nextCheck=now+30000;
+            return;
+        }
+        queryFailures=0;
+        nextCheck=now+(c.status>=0||now<linger?1300:120000);
+        if(!c.number.empty()&&c.status>=0&&c.number.size()>24)c.number.resize(24);
+        if(force||last.status!=c.status||last.number!=c.number){
+            auto p=new Call(c);
+            if(!PostMessageW(window,wmCall,0,(LPARAM)p))delete p;
+        }
+        last=c;
+        if(c.status<0&&pcm){pcm=false;try{at.ask("AT+QPCMV=0");}catch(const Rejected&){}}
+    }
+    void run(At& at,Job& j,HWND h){
+        auto c=calls(at.ask("AT+CLCC"));
+        if(j.kind==Task::DialCall){
+            ensure(c.status<0,L"已有通话，请先结束");
+            at.ask(dialCommand(wide(j.value)),30000);
+            linger=GetTickCount64()+10000;
+        }else if(j.kind==Task::AnswerCall){
+            ensure(c.status==4,L"当前没有可接听的来电");
+            at.ask("ATA",15000);linger=GetTickCount64()+5000;
+        }else if(j.kind==Task::DropCall){
+            ensure(c.status>=0,L"当前无语音通话");
+            at.ask("AT+CHUP",10000);linger=GetTickCount64()+2500;
+        }else if(j.kind==Task::Tone){
+            ensure(c.status==0&&j.value.size()==1&&j.value.find_first_not_of("0123456789#*")==string::npos,L"请在接通后发送按键");
+            at.ask("AT+VTS=\""+j.value+"\"");
+        }else if(j.kind==Task::UseAudio){
+            ensure(c.status==0,L"语音通话尚未接通");
+            if(!pcm&&j.value=="AT"){
+                try{at.ask("AT+QPCMV=1,2");pcm=true;}
+                catch(const Rejected&){
+                    j.note=L"QPCMV 被拒绝，改用 USB 直连。若下行无声，请检查模块语音桥";
+                }
+            }
+        }
+        if(j.note.empty())j.note=L"语音状态已更新";
+        sync(at,h,true);
+    }
+};
+inline void runJob(At& at,Job& j){
+    if(j.kind==Task::ReadOnlySms||j.kind==Task::AllSms||j.kind==Task::DeleteSms){
+        size_t deleted=0;
+        try{
+            withMailbox(at,j.store,[&]{
+                if(j.kind==Task::DeleteSms){
+                    at.checkSms();
+                    eraseParts(at,j.store,j.erase,deleted);
+                }
+                j.messages=at.messages(j.all,j.store);
+                j.capacity=mailbox(at).capacity;
+                if(deleted){
+                    for(auto& m:j.messages)ensure(!containsSlot(j.erase,m),L"删除后回读仍存在原短信");
+                }
+            });
+        }catch(...){
+            if(deleted)throw W(L"已提交删除 "+to_wstring(deleted)+L" 段，未完成全部核对，请刷新原存储区");
+            throw;
+        }
+        j.note=deleted?L"已从"+W(j.store=="ME"?L"模块":L"SIM 卡")+L"删除 "+to_wstring(deleted)+L" 段并回读":
+            L"已加载 "+to_wstring(assemble(j.messages).size())+L" 条短信";
+    }else if(j.kind==Task::Submit)j.note=at.sendMessage(j.value);
+    else{
+        auto before=readState(at,linkInfo());
+        if(j.kind!=Task::Read&&j.kind!=Task::Reconnect){
+            ensure(before.fw==j.state.fw,L"设备已变化，请刷新");
+            if(j.kind==Task::Radio)ensure(before.mode==j.state.mode,L"制式已变化，请刷新");
+            backup(before);
+            if(j.kind==Task::Radio)setMode(at,before.mode,j.mode);
+            else if(j.kind==Task::ChangeApn)setAPN(at,j.profile,j.value);
+            else if(j.kind==Task::Band)applyMask(at,j.state.mask,j.value);
+            else if(j.kind==Task::CellLock)applyLock(at,j.target);
+            j.state=readState(at,linkInfo());
+            j.note=L"配置已回读，原值已备份。请检查注册和实际驻留小区。";
+            if(j.kind==Task::CellLock&&j.state.lock.status==1)j.note=L"配置已记录，尚未生效。请先确保有备用网络，再考虑断电重连。";
+        }else{
+            j.state=std::move(before);
+            j.note=j.state.link.primary()?L"模块正在供网":L"当前默认出口为其他网络";
+            j.note+=L"     ·     "+j.state.link.ports;
+        }
+        j.gotState=true;
+    }
+}
+void App::launch(){
+    stop.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    kick.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+    if(!stop.h||!kick.h)throw W(L"无法创建监听事件");
+    DWORD on=1,n=sizeof on;
+    if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"Listen",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)listening=on!=0;
+    on=1;n=sizeof on;
+    if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"AutoBody",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)autoBody=on!=0;
+    worker=thread([this]{dispatch();});
+}
+void App::dispatch(){
+    unique_ptr<At> at;
+    SmsWatch watcher;VoiceSession voice;
+    auto resetVoice=[&](){
+        if(voice.last.status>=0||voice.linger)PostMessageW(window,wmCall,0,0);
+        voice={};
+    };
+    HANDLE waits[]={stop.h,kick.h};
+    int state=-1;
+    auto status=[&](int code){
+        if(state!=code){PostMessageW(window,wmWatch,code,0);state=code;}
+    };
+    auto postSms=[&](unique_ptr<Message> m){
+        auto raw=m.release();
+        if(!PostMessageW(window,wmIncoming,0,(LPARAM)raw))delete raw;
+    };
+    while(WaitForSingleObject(stop.h,0)!=WAIT_OBJECT_0){
+        unique_ptr<Job> j;
+        {
+            lock_guard<mutex> guard(gate);
+            ResetEvent(kick.h);
+            j=std::move(pending);
+        }
+        if(!listening&&!j&&voice.last.status<0&&GetTickCount64()>=voice.linger){
+            at.reset();status(0);
+            WaitForMultipleObjects(2,waits,FALSE,INFINITE);continue;
+        }
+        W error;
+        try{
+            if(j&&j->kind==Task::Reconnect){at.reset();resetVoice();}
+            if(!at){
+                at=make_unique<At>();
+                watcher=SmsWatch{};
+                if(listening){
+                    try{
+                        auto values=split(at->query("AT+CNMI?","+CNMI:"));
+                        auto port=at->query("AT+QURCCFG=\"urcport\"","+QURCCFG:");
+                        watcher.eventMode=values.size()>=2&&values[0]!="0"&&values[1]=="1"&&port.find("usbat")!=string::npos;
+                    }catch(const Rejected&){}
+                }
+            }
+            auto dispatchEvents=[&](){
+                auto notifications=std::move(at->stream.events);at->stream.events.clear();
+                for(auto& key:notifications){
+                    if(!listening||!watcher.unique(key,GetTickCount64()))continue;
+                    auto f=split(key);auto m=make_unique<Message>();
+                    try{
+                        if(watcher.store.empty())watcher.count(at->query("AT+CPMS?","+CPMS:"));
+                        if(autoBody&&f[0]==watcher.store&&at->query("AT+CMGF?","+CMGF:")=="0")*m=at->readSlot(f[1],f[0]);
+                    }catch(...){}
+                    postSms(std::move(m));
+                }
+                auto now=GetTickCount64();
+                if(now>=watcher.next||!notifications.empty()){
+                    try{
+                        auto used=at->query("AT+CPMS?","+CPMS:");
+                        if(watcher.count(used)&&at->stream.events.empty()&&listening){
+                            auto m=make_unique<Message>();
+                            if(autoBody)try{
+                                at->checkSms();
+                                auto fresh=inbox(at->ask("AT+CMGL=0",15000),watcher.store);
+                                if(!fresh.empty())*m=std::move(fresh.front());
+                            }catch(const Rejected&){}
+                            postSms(std::move(m));
+                        }
+                    }catch(const Rejected&){}
+                    watcher.next=now+(watcher.eventMode?120000:30000);
+                }
+            };
+            if(j&&j->kind==Task::Sample)j->observation=opt::sample(*at);
+            else if(j&&j->kind==Task::ObservePlan){
+                opt::loadConfig(at->deviceKey);
+                ensure(opt::config(*at).matches(j->survey.expected),L"配置已变化，优先级监测暂停");
+                j->observation=opt::sample(*at);
+                j->attached=at->query("AT+CGATT?","+CGATT:")=="1";
+            }
+            else if(j&&j->kind==Task::Speed){
+                opt::Engine engine{*at,stop.h,cancelTest,[&](opt::Update u){
+                    auto p=new opt::Update(std::move(u));
+                    if(!PostMessageW(window,wmBench,0,(LPARAM)p))delete p;
+                },[&]{
+                    if(!at->stream.events.empty())dispatchEvents();
+                    if(at->stream.callEvent)voice.sync(*at,window);
+                    if(voice.last.status>=0)throw opt::Cancel{};
+                }};
+                engine.run(j->survey,*j);
+                if(j->unlockPending){
+                    opt::completeUnlock(at,*j,[&](W t){engine.progress(t);});
+                    if(!at)throw W(L"等待模块重新连接，请再次核实原配置");
+                    watcher=SmsWatch{};resetVoice();
+                    watcher.eventMode=j->gotState&&j->state.cnmi.find(L",1,")!=W::npos&&j->state.urc.find(L"usbat")!=W::npos;
+                }
+            }else if(j&&j->kind>=Task::DialCall)voice.run(*at,*j,window);
+            else if(j)runJob(*at,*j);
+            voice.sync(*at,window);
+            if(listening||voice.last.status>=0||GetTickCount64()<voice.linger){
+                dispatchEvents();
+                status(!listening?0:watcher.eventMode?1:2);
+                auto now=GetTickCount64();auto wake=min(watcher.next,voice.nextCheck);
+                if(!j&&!at->stream.callEvent&&at->stream.events.empty())
+                    at->idle(stop.h,kick.h,DWORD(wake>now?wake-now:0));
+            }else at.reset();
+        }catch(const Rejected& e){
+            W stage;
+            if(j)switch(j->kind){
+                case Task::UseAudio:stage=L"通话状态检查";break;
+                case Task::DialCall:stage=L"拨号或通话查询";break;
+                case Task::AnswerCall:stage=L"接听";break;
+                case Task::DropCall:stage=L"挂断";break;
+                case Task::Tone:stage=L"按键音";break;
+                default:break;
+            }
+            error=stage+L"模块返回 "+e.text;
+        }
+        catch(const W& e){error=e;at.reset();}
+        catch(...){error=L"请检查设备连接";at.reset();}
+        if(!error.empty()&&!at){resetVoice();status(3);}
+        if(j){
+            j->error=error;
+            auto raw=j.release();
+            if(!PostMessageW(window,wmDone,0,(LPARAM)raw))delete raw;
+        }
+        if(!error.empty()&&!at&&listening)WaitForMultipleObjects(2,waits,FALSE,8000);
+    }
+}
+void App::start(Job j,bool quiet){
+    if(busy||quitting||modal){if(!quiet&&busy){note=L"正在访问模块，请稍后重试";redraw();}return;}
+    quietRefresh=quiet;
+    busy=true;editingLocked=j.kind!=Task::Read&&j.kind!=Task::Sample;
+    j.state=s;
+    if(j.kind==Task::ReadOnlySms||j.kind==Task::AllSms||j.kind==Task::DeleteSms){
+        j.store=messageStore();
+        j.all=j.kind==Task::DeleteSms?showAll:j.kind==Task::AllSms;
+    }
+    if(!quiet)note=j.kind==Task::Read?L"正在更新…":j.kind==Task::Submit?L"正在提交短信…":L"正在访问模块…";
+    if(!quiet){controls();redraw();}
+    lock_guard<mutex> guard(gate);
+    pending=make_unique<Job>(std::move(j));SetEvent(kick.h);
+}
+void App::notify(bool test,const Message* message){
+    voiceToast=false;
+    NOTIFYICONDATAW data=tray;
+    data.uFlags=NIF_INFO;
+    data.dwInfoFlags=NIIF_INFO|NIIF_RESPECT_QUIET_TIME;
+    wcscpy_s(data.szInfoTitle,test?L"DJI 4G · 通知测试":L"DJI 4G · 新短信");
+    wcscpy_s(data.szInfo,test?L"Windows 通知通道测试。此提示不代表真实来信。":L"模块收到新短信，点击打开收件箱。");
+    if(!test&&autoBody&&message&&!message->from.empty()){
+        auto heading=L"新短信  ·  "+personLabel(message->from);
+        auto body=message->body;
+        if(body.size()>246){body.resize(246);body+=L"…";}
+        wcsncpy_s(data.szInfoTitle,heading.c_str(),_TRUNCATE);
+        wcsncpy_s(data.szInfo,body.c_str(),_TRUNCATE);
+    }
+    if(!Shell_NotifyIconW(NIM_MODIFY,&data))note=L"通知请求失败，请检查系统托盘";
+    else if(test)note=L"已提交通知测试，请检查 Windows 通知和勿扰设置";
+    redraw();
+}
+void App::updateSms(){
+    if(!initialized)return;
+    display=assemble(sms);
+    marked.erase(remove_if(marked.begin(),marked.end(),[&](auto& parts){
+        return none_of(display.begin(),display.end(),[&](auto& m){return parts==m.parts;});
+    }),marked.end());
+    if(display.empty())batch=false;
+    bool shown=GetWindowLongPtrW(ctl[Messages],GWL_STYLE)&WS_VISIBLE;
+    if(shown)SendMessageW(ctl[Messages],WM_SETREDRAW,FALSE,0);
+    SendMessageW(ctl[Messages],LB_RESETCONTENT,0,0);
+    for(auto& m:display)SendMessageW(ctl[Messages],LB_ADDSTRING,0,(LPARAM)m.from.c_str());
+    if(shown)SendMessageW(ctl[Messages],WM_SETREDRAW,TRUE,0);
+    chooseMessage(display.empty()?-1:0);
+    InvalidateRect(ctl[Messages],nullptr,FALSE);
+    redraw();
+}
+void App::incoming(unique_ptr<Message> m){
+    if(!listening||quitting)return;
+    ++newCount;lastSms=timestamp();
+    notify(false,m.get());
+    if(!m->from.empty()&&!m->parts.empty()&&m->parts.front().store==messageStore()&&showAll){
+        auto same=[&](const Message& p){return p.parts==m->parts;};
+        if(none_of(sms.begin(),sms.end(),same))sms.insert(sms.begin(),std::move(*m));
+        if(sms.size()>128)sms.pop_back();
+        updateSms();
+    }
+    if(initialized){
+        note=L"收到新短信，可在「短信」页查看";
+        if(tab==Sms&&IsWindowVisible(window)&&!composing&&!modal&&!autoBody)loadInbox();
+        InvalidateRect(ctl[Sms],nullptr,FALSE);
+    }
+    redraw();
+}
