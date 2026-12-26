@@ -10,6 +10,10 @@ inline W cleanNumber(W number){
 inline W matchKey(const W& n){
     return n.size()==14&&n.find(L"+861")==0?n.substr(3):n;
 }
+inline bool sameParty(const Call& expected,const Call& actual){
+    return expected.inbound==actual.inbound&&(expected.number.empty()||actual.number.empty()||
+        matchKey(expected.number)==matchKey(actual.number));
+}
 struct AddressBook{
     vector<Person> people,recent;
     W name(const W& number)const{

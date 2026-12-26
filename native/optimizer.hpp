@@ -39,6 +39,16 @@ struct Position{
     Signal cell;
     double power,quality;
 };
+inline int freshSamples(const deque<Signal>& history,ULONGLONG after,ULONGLONG now){
+    if(history.empty()||now-history.back().tick>=2500)return 0;
+    auto& latest=history.back();
+    int n=0;
+    for(auto it=history.rbegin();it!=history.rend()&&n<10;++it){
+        if(!it->valid()||!it->same(latest)||it->tick<=after||latest.tick-it->tick>13000)break;
+        ++n;
+    }
+    return n;
+}
 inline Position position(const deque<Signal>& hist){
     ensure(hist.size()>=10,L"请保持当前位置，等待 10 个读数");
     auto& now=hist.back();
@@ -125,30 +135,67 @@ struct Config{
 inline Config config(At& at){return {getMode(at),readMask(at),readLock(at)};}
 inline W journal(){return home()+L"\\SpeedTest.pending";}
 inline bool pendingRestore(){return GetFileAttributesW(journal().c_str())!=INVALID_FILE_ATTRIBUTES;}
-inline string serialize(const Config& c,ULONGLONG key){
+// Legacy records are still valid for recovery. New records distinguish a retained
+// priority lock from an interrupted survey, even when both target the same cell.
+enum class Purpose {Legacy,Survey,Priority};
+struct Record {
+    bool exists=false,verified=false;
+    Purpose purpose=Purpose::Legacy;
+    Config original;
+};
+inline string serialize(const Config& c,ULONGLONG key,Purpose purpose=Purpose::Legacy){
     ostringstream out;
-    out<<"LTE1 "<<key<<" "<<c.mode<<" "<<c.mask<<" "<<c.lock.action<<" "<<c.lock.freq<<" "<<c.lock.pci<<"\n";
+    out<<"LTE1 "<<key<<" "<<c.mode<<" "<<c.mask<<" "<<c.lock.action<<" "<<c.lock.freq<<" "<<c.lock.pci;
+    if(purpose!=Purpose::Legacy)out<<(purpose==Purpose::Priority?" PRIORITY":" SURVEY");
+    out<<"\n";
     return out.str();
 }
-inline Config decodeConfig(const string& text,ULONGLONG key){
+inline Config decodeConfig(const string& text,ULONGLONG key,Purpose* purpose=nullptr){
     istringstream in(text);string tag;ULONGLONG id=0;Config c;
     in>>tag>>id>>c.mode>>c.mask>>c.lock.action>>c.lock.freq>>c.lock.pci;c.lock.status=0;
-    ensure(in&&tag=="LTE1"&&id==key,L"请连接原模块，核对测试恢复记录");
+    ensure(in&&tag=="LTE1"&&id==key,L"请连接原模块，核对恢复记录");
+    string use;
+    in>>ws;
+    if(!in.eof()){
+        in>>use>>ws;
+        ensure(in.eof()&&(use=="PRIORITY"||use=="SURVEY"),L"恢复记录格式无效");
+    }
+    if(purpose)*purpose=use=="PRIORITY"?Purpose::Priority:use=="SURVEY"?Purpose::Survey:Purpose::Legacy;
     c.mask=normalize(c.mask);lockCommand(c.lock);bandCommand(c.mask);
     ensure(c.known(),L"恢复记录无效");return c;
 }
-inline void saveConfig(const Config& c,ULONGLONG key){
-    auto data=serialize(c,key);auto tmp=journal()+L".tmp";
+inline void saveConfig(const Config& c,ULONGLONG key,Purpose purpose=Purpose::Legacy){
+    auto data=serialize(c,key,purpose);auto tmp=journal()+L".tmp";
     {Handle h;h.h=CreateFileW(tmp.c_str(),GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
     DWORD n=0;
     ensure(h.h!=INVALID_HANDLE_VALUE&&WriteFile(h.h,data.data(),DWORD(data.size()),&n,nullptr)&&n==data.size()&&FlushFileBuffers(h.h),L"无法保存恢复记录");}
     ensure(MoveFileExW(tmp.c_str(),journal().c_str(),MOVEFILE_WRITE_THROUGH),L"存在未完成的恢复，请先核对");
 }
-inline Config loadConfig(ULONGLONG key){
+inline Config loadConfig(ULONGLONG key,Purpose* purpose=nullptr){
     Handle h;h.h=CreateFileW(journal().c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
     char buf[256]{};DWORD n=0;
     ensure(h.h!=INVALID_HANDLE_VALUE&&ReadFile(h.h,buf,sizeof buf,&n,nullptr)&&n<sizeof buf,L"没有可用的恢复记录");
-    return decodeConfig(string(buf,n),key);
+    return decodeConfig(string(buf,n),key,purpose);
+}
+inline Record inspect(ULONGLONG key){
+    Record r;r.exists=pendingRestore();
+    if(r.exists)try{r.original=loadConfig(key,&r.purpose);r.verified=true;}catch(const W&){}
+    return r;
+}
+inline int retained(const Record& record,const Config& live,const string& pool,const vector<Aim>& queue){
+    if(!record.verified||record.purpose==Purpose::Survey||!live.known()||live.mode!=3||
+       live.lock.status!=0||pool.empty()||pool=="0"||live.matches(record.original))return -1;
+    for(size_t i=0;i<queue.size();++i){
+        const auto& a=queue[i];
+        if(a.band){
+            if(live.lock.action==0&&hasBand(pool,a.band)&&live.mask==flipBand("0",a.band))return int(i);
+        }else if(live.mask==pool&&live.lock.matches({a.p<0?1:2,a.f,a.p,0}))return int(i);
+    }
+    return -1;
+}
+inline void clearRestored(ULONGLONG key,const Config& live){
+    ensure(live.known()&&live.matches(loadConfig(key)),L"当前配置尚未恢复，保留恢复记录");
+    ensure(DeleteFileW(journal().c_str())!=FALSE,L"无法清除恢复记录");
 }
 // A failed write can still take effect. Restore from fresh reads, including on cancellation.
 template<class Radio> void tune(Radio& r,const Aim& a){

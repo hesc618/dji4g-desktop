@@ -25,6 +25,10 @@ void checkClient(){
     ensure(copy.encode()==b.encode(),L"DPAPI round trip");
     short samples[]={0,-32768,32767};
     ensure(AudioPipe::level((char*)samples,sizeof samples)==32768,L"meter peak");
+    AudioProgress up{0,1000},down{0,1000};
+    ensure(up.advancing(0,4999)&&down.advancing(49,4999),L"voice startup grace");
+    ensure(!up.advancing(0,5000)&&down.advancing(50,5000),L"one-way stall");
+    ensure(up.advancing(1,5020)&&!down.advancing(50,9000),L"silent frames are still progress");
     using namespace opt;
     vector<Aim> q;appendAim(q,{3});appendAim(q,{0,1300});appendAim(q,{0,1300,23});
     ensure(!appendAim(q,{3})&&unpackAims(packAims(q)).at(2).p==23,L"priority persistence");
@@ -98,6 +102,15 @@ int main(){
         ensure(stream.events==Lines{"ME,17","ME,19"},L"split +CMTI");
         SmsWatch w;
         ensure(!w.count("\"ME\",15,23")&&w.unique("ME,17",1000)&&!w.unique("ME,17",1010)&&!w.count("\"ME\",16,23")&&w.count("\"ME\",17,23"),L"SMS dedupe");
+        w.erased({{"ME","17","FF"}});
+        ensure(w.unique("ME,17",1020)&&!w.count("\"ME\",17,23"),L"immediate slot reuse");
+        ensure(w.unique("SM,1",1030)&&w.count("\"ME\",19,23")==2,L"other SIM event does not mask a batch");
+        Message hit;hit.parts={{"ME","18","AA"}};
+        Message other;other.parts={{"ME","19","BB"}};
+        Message old;old.parts={{"ME","02","CC"}};
+        auto fresh=w.recent({hit,hit,other,old},2,1050);
+        ensure(fresh.size()==2&&fresh.back().parts==other.parts&&!w.unique("ME,19",1060),L"fallback dedupe and limit");
+        ensure(w.count("\"ME\",20,23")==1,L"fallback does not consume next event");
         auto mask=normalize("0x42000001e20b0e18df");
         ensure(hasBand(mask,71)&&hasBand(mask,66)&&hasBand(mask,3)&&!hasBand(mask,6)&&flipBand(flipBand(mask,71),71)==mask,L"band width");
         ensure(bandCommand("4")=="AT+QCFG=\"band\",0,4,0,1"&&flipBand("0",3)=="4",L"band syntax");

@@ -2,6 +2,19 @@
 [CmdletBinding()]
 param([ValidateSet('Status','Start','Stop')][string]$Action='Status',[string]$Apk,[int]$Transport=0,[switch]$Interactive)
 $ErrorActionPreference='Stop'
+function Format-VoiceStatus([string]$Details){
+    $raw=$Details.Trim()
+    if($raw -match '(?m)^UAC=0\s*$'){
+        $summary='模块 USB 音频未开启。电脑能检测到声卡，通话仍可能无声。请在有备用网络时从本地 APK 启动语音桥，再检查状态。'
+    }elseif($raw -match '(?m)^UAC=1\s*$' -and $raw -match '(?m)^p RUNNING\s*$' -and $raw -match '(?m)^c RUNNING\s*$'){
+        $summary='模块的播放和采集通道都在运行。请在电话页选 USB 直连，用设备测试检查电脑麦克风和扬声器。实际双向声音需要通话确认。'
+    }elseif($raw -match '(?m)^UAC=1\s*$'){
+        $summary='模块 USB 音频已开启，尚未确认双向通道都在运行。若通话无声，请检查模块语音桥。'
+    }else{
+        $summary='未能判断模块音频状态。请检查模块连接和语音桥。'
+    }
+    $summary+[Environment]::NewLine+[Environment]::NewLine+$raw
+}
 function Invoke-VoiceRoute {
     $adb=Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
     if(!(Test-Path -LiteralPath $adb)){$adb=(Get-Command adb.exe -CommandType Application -ErrorAction Stop).Source}
@@ -93,6 +106,9 @@ function Invoke-VoiceRoute {
 }
 if($Interactive){
     Add-Type -AssemblyName System.Windows.Forms
-    try{$result=Invoke-VoiceRoute | Out-String}catch{$result=$_.Exception.Message}
+    try{
+        $result=Invoke-VoiceRoute | Out-String
+        if($Action -eq 'Status'){$result=Format-VoiceStatus -Details $result}
+    }catch{$result=$_.Exception.Message}
     $null=[Windows.Forms.MessageBox]::Show($result,'DJI 4G · 模块语音')
 }else{Invoke-VoiceRoute}

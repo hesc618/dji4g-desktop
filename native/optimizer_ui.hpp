@@ -2,7 +2,6 @@
 #include "window.hpp"
 inline W fieldReportPath(){return home()+L"\\FieldReport\\index.html";}
 void App::optimizerInit(){
-    button(Optimize,L"信号优化",14,432,157,42);
     button(LiveGraph,L"实时与摆位",484,31,115);
     button(Leader,L"测速与排名",607,31,115);
     button(Mark,L"记录当前摆位",793,382,148);
@@ -13,14 +12,14 @@ void App::optimizerInit(){
     button(Repeats,L"",518,126,146);items[Repeats]={L"快速 · 1 轮",L"中位数 · 3 轮"};select(Repeats,0);
     button(Begin,L"开始测速",790,126,150);
     button(CancelTest,L"停止并恢复",790,126,150);
-    button(RestoreTest,L"恢复原配置",790,126,150);
+    button(RestoreTest,L"查看优先级",790,197,150,34);
     button(Previous,L"上一页",781,542,75,32);
     button(Next,L"下一页",865,542,75,32);
     button(SaveResults,L"导出 CSV",841,604,122,32);
     button(FieldReport,L"本机实测报告",684,604,144,32);
     hasReport=GetFileAttributesW(fieldReportPath().c_str())!=INVALID_FILE_ATTRIBUTES;
     recovery=opt::pendingRestore();
-    if(recovery){ranking=true;note=testStatus=L"存在待核实的测速配置，请到「信号优化」恢复";}
+    if(recovery)note=L"检测到配置记录，正在核对模块";
 }
 void App::optimizerControls(){
     bool on=tab==Optimize,board=on&&ranking;
@@ -28,17 +27,18 @@ void App::optimizerControls(){
     visible(FieldReport,on&&hasReport);
     for(int id:{Mark,ClearMarks})visible(id,on&&!ranking);
     for(int id:{Scope,Repeats,Previous,Next})visible(id,board);
-    visible(Begin,board&&!testing&&!recovery);
+    visible(Begin,board&&!testing);
     visible(CancelTest,board&&testing);
     visible(RestoreTest,board&&!testing&&recovery);
     enabled(Begin,(!busy||quietRefresh)&&s.ready&&currentCall.status<0);
-    enabled(RestoreTest,(!busy||quietRefresh)&&currentCall.status<0);
-    enabled(CancelTest,testing&&!cancelTest&&!recovery);
-    enabled(Repeats,!testing&&!recovery);enabled(Scope,!testing&&!recovery);
+    enabled(RestoreTest,!testing);
+    set(RestoreTest,retainedAim>=0||activeAim>=0?L"查看优先级":L"查看恢复记录");
+    enabled(CancelTest,testing&&!cancelTest&&!restoring);
+    enabled(Repeats,!testing);enabled(Scope,!testing&&!recovery);
     enabled(LiveGraph,!testing);
     enabled(Previous,resultPage>0);enabled(Next,(resultPage+1)*5<int(results.size()));
     enabled(ClearMarks,!positions.empty());
-    enabled(Mark,!testing&&positions.size()<4);
+    enabled(Mark,!testing&&positions.size()<4&&placementCount()==10);
     enabled(SaveResults,!results.empty()||!positions.empty()||!history.empty());
 }
 void App::record(opt::Signal v){
@@ -48,12 +48,13 @@ void App::record(opt::Signal v){
     while(history.size()>60)history.pop_front();
     if(tab==Optimize&&!ranking){
         enabled(SaveResults,true);
+        enabled(Mark,!testing&&positions.size()<4&&placementCount()==10);
         auto area=rc(215,103,752,492);InvalidateRect(window,&area,FALSE);
     }
 }
 void App::progress(opt::Update u){
     if(!u.text.empty())testStatus=u.text;
-    if(applying){if(!u.text.empty()){note=u.text;redraw();}return;}
+    if(applying){testStep=u.step;if(!u.text.empty()){note=u.text;redraw();}return;}
     if(u.sample.valid())record(u.sample);
     testStep=u.step;
     if(u.finished){
@@ -91,7 +92,7 @@ void App::optimizerAction(int id){
         ranking=id==Leader;InvalidateRect(ctl[LiveGraph],nullptr,FALSE);InvalidateRect(ctl[Leader],nullptr,FALSE);
     }else if(id==Mark){
         ensure(positions.size()<4,L"请重置对比后重新记录");
-        ensure(!history.empty()&&GetTickCount64()-history.back().tick<2500,L"等待新读数");
+        ensure(placementCount()==10,L"请在同一小区等待 10 个新读数");
         positions.push_back(opt::position(history));
         note=L"摆位 "+W(1,wchar_t('A'+positions.size()-1))+L" 已保存，调整位置后请保持至少 10 秒";
     }else if(id==ClearMarks){positions.clear();note=L"已清除摆位记录";}
@@ -104,14 +105,17 @@ void App::optimizerAction(int id){
     }else if(id==CancelTest){cancelTest=true;testStatus=L"正在停止，等待当前操作结束…";}
     else if(id==Previous||id==Next){
         resultPage=clamp(resultPage+(id==Next?1:-1),0,max(0,(int(results.size())-1)/5));
-    }else if(id==Begin||id==RestoreTest){
+    }else if(id==RestoreTest){
+        orderOpen=true;page(Air);return;
+    }else if(id==Begin){
         if(busy||testing||modal||quitting)return;
         Job j;j.kind=Task::Speed;
-        auto& q=j.survey;q.recover=id==RestoreTest;
-        W prompt=L"将核实原模块并恢复上次测速前的制式、频段和小区锁。解锁待生效时会重启模块一次，可能暂时断网。";
-        if(!q.recover){
-            ensure(!recovery,L"请先核实原配置");
-            int scope=sel(Scope);q.rounds=sel(Repeats)==1?3:1;
+        auto& q=j.survey;
+        W prompt;
+        {
+            int scope=sel(Scope);
+            ensure(scope>=0&&(!recovery||scope==0),L"请先核对保留的配置");
+            q.rounds=sel(Repeats)==1?3:1;
             q.targets=opt::plan(scope,choices,selectedBands);q.changes=scope!=0;
             ensure(!q.targets.empty(),scope==3?L"请在「频段与小区」勾选候选频段，无需应用":L"未发现 LTE 小区，请刷新");
             W list;
@@ -123,11 +127,10 @@ void App::optimizerAction(int id){
         }
         modal=true;int answer=MessageBoxW(window,prompt.c_str(),L"信号优化中心",MB_OKCANCEL|MB_ICONINFORMATION);
         modal=false;
-        if(answer!=IDOK||busy||quitting)return;
-        if(!q.recover){results.clear();resultPage=0;}
-        if(q.recover)set(CancelTest,L"恢复中…");
-        else set(CancelTest,q.changes?L"停止并恢复":L"停止测速");
-        testStatus=q.recover?L"核对恢复记录":L"正在核实模块网络";
+        if(answer!=IDOK||busy||quitting||currentCall.status>=0)return;
+        results.clear();resultPage=0;
+        set(CancelTest,q.changes?L"停止并恢复":L"停止测速");
+        testStatus=L"正在核实模块网络";
         testCount=int(q.targets.size());testStep=0;cancelTest=false;testing=true;
         start(std::move(j));return;
     }
@@ -143,7 +146,7 @@ inline void signalTrace(Canvas c,const deque<opt::Signal>& points,int x,bool pow
     auto pen=CreatePen(PS_SOLID,max(1,px(2)),color);auto old=SelectObject(c.dc,pen);
     int i=60-int(points.size());const opt::Signal* last=nullptr;
     for(auto& v:points){
-        int xx=x+i++*w/59;
+        int xx=x+5+i++*(w-9)/59;
         if(!v.valid()){last=nullptr;continue;}
         int yy=y+h-(clamp(power?v.rsrp:v.rsrq,lo,hi)-lo)*h/(hi-lo);
         if(last&&last->same(v))LineTo(c.dc,px(xx),px(yy));
@@ -168,9 +171,8 @@ void App::optimizerPage(Canvas c){
         c.text(L"最近 60 次采样    ·    约 1 秒一次    ·    橙点代表小区变化    ·    数值越接近 0 越好",239,311,696,26,12,muted);
         c.card(215,365,752,230);
         c.text(L"天线摆位",239,385,120,29,17,ink,600);
-        int n=0;
-        for(auto it=history.rbegin();it!=history.rend()&&it->valid()&&v.same(*it)&&n<10&&v.tick-it->tick<=13000;++it)++n;
-        c.text(L"同一小区   "+to_wstring(n)+L" / 10",360,385,282,29,13,n==10?accent:muted,550);
+        int n=placementCount();
+        c.text(positions.size()>=4?L"已记录 4 个位置":L"同小区新读数   "+to_wstring(n)+L" / 10",360,385,282,29,13,n==10?accent:muted,550);
         if(positions.empty()){
             c.fill(239,440,700,126,RGB(240,248,247),10);
             c.text(L"先记录原位 A，再移到窗边或转动天线",257,456,663,31,16,ink,600);
@@ -202,8 +204,9 @@ void App::optimizerPage(Canvas c){
     auto targets=plan(sel(Scope),choices,selectedBands);
     c.text(to_wstring(testing?testCount:int(targets.size()))+L" 项",672,126,106,36,14,accent,600,DT_CENTER);
     W hint=sel(Scope)==3?L"在「频段与小区」勾选需要测试的频段，无需应用。":sel(Scope)==0?L"当前连接只测速，不改配置。":L"按当前和邻区列表逐项测试，临时修改设置，可能断网。";
+    if(recovery&&!testing)hint=planLabel()+L"。仅测当前连接，";
     c.text(hint+L"每项约 "+fmt(sel(Repeats)?6.75:2.25,2)+L" MiB。",239,171,701,24,13,muted);
-    c.text((testing&&testCount?to_wstring(testStep)+L" / "+to_wstring(testCount)+L"   ":L"")+testStatus,239,200,700,27,14,recovery?RGB(173,82,25):accent,550);
+    c.text((testing&&testCount?to_wstring(testStep)+L" / "+to_wstring(testCount)+L"   ":L"")+testStatus,239,200,recovery&&!testing?530:700,27,14,accent,550);
     if(testing&&testCount){c.fill(239,233,700,4,faint);c.fill(239,233,testStep*700/testCount,4,accent);}
     c.card(215,264,752,331);
     c.text(L"实测排名",239,279,135,30,17,ink,600);

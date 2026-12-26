@@ -117,23 +117,37 @@ struct AudioPipe {
         }
     }
 };
+struct AudioProgress {
+    unsigned frames=0;
+    ULONGLONG last=0;
+    bool advancing(unsigned count,ULONGLONG now){
+        if(count!=frames){frames=count;last=now;}
+        return now-last<4000;
+    }
+};
 struct VoiceBridge{
     AudioPipe up,down;
     Handle cancel;
     atomic<bool> mute{false};
     thread io;
-    void begin(const AudioPorts& ports,int mic,int speaker,HWND window,UINT failed){
+    void begin(const AudioPorts& ports,int mic,int speaker,HWND window,UINT failed,UINT_PTR generation){
         ensure(ports.usb()&&mic>=0&&speaker>=0,L"未找到双向音频设备");
         cancel.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         ensure(cancel.h!=nullptr,L"无法创建音频事件");
         down.open(ports.source,speaker);up.open(mic,ports.sink);
-        io=thread([this,window,failed]{
+        io=thread([this,window,failed,generation]{
+            AudioProgress input{0,GetTickCount64()},output=input;
             HANDLE events[]={cancel.h,up.ready.h,down.ready.h};
             for(;;){
                 auto r=WaitForMultipleObjects(3,events,FALSE,4000);
                 if(r==WAIT_OBJECT_0)return;
                 if((r!=WAIT_OBJECT_0+1&&r!=WAIT_OBJECT_0+2)||!up.pump(mute)||!down.pump(false)){
-                    PostMessageW(window,failed,0,0);return;
+                    PostMessageW(window,failed,generation,0);return;
+                }
+                auto now=GetTickCount64();
+                bool tx=input.advancing(up.frames.load(),now),rx=output.advancing(down.frames.load(),now);
+                if(!tx||!rx){
+                    PostMessageW(window,failed,generation,tx?2:rx?1:0);return;
                 }
             }
         });

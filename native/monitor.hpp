@@ -23,7 +23,7 @@ struct VoiceSession {
         queryFailures=0;
         nextCheck=now+(c.status>=0||now<linger?1300:120000);
         if(!c.number.empty()&&c.status>=0&&c.number.size()>24)c.number.resize(24);
-        if(force||last.status!=c.status||last.number!=c.number){
+        if(force||last.status!=c.status||last.number!=c.number||last.inbound!=c.inbound){
             auto p=new Call(c);
             if(!PostMessageW(window,wmCall,0,(LPARAM)p))delete p;
         }
@@ -37,16 +37,16 @@ struct VoiceSession {
             at.ask(dialCommand(wide(j.value)),30000);
             linger=GetTickCount64()+10000;
         }else if(j.kind==Task::AnswerCall){
-            ensure(c.status==4,L"当前没有可接听的来电");
+            ensure(c.status==4&&sameParty(j.targetCall,c),L"原来电已结束或已切换");
             at.ask("ATA",15000);linger=GetTickCount64()+5000;
         }else if(j.kind==Task::DropCall){
-            ensure(c.status>=0,L"当前无语音通话");
+            ensure(c.status>=0&&sameParty(j.targetCall,c),L"原语音通话已结束或已切换");
             at.ask("AT+CHUP",10000);linger=GetTickCount64()+2500;
         }else if(j.kind==Task::Tone){
             ensure(c.status==0&&j.value.size()==1&&j.value.find_first_not_of("0123456789#*")==string::npos,L"请在接通后发送按键");
             at.ask("AT+VTS=\""+j.value+"\"");
         }else if(j.kind==Task::UseAudio){
-            ensure(c.status==0,L"语音通话尚未接通");
+            ensure(c.status==0&&sameParty(j.targetCall,c),L"原通话尚未接通或已切换");
             if(!pcm&&j.value=="AT"){
                 try{at.ask("AT+QPCMV=1,2");pcm=true;}
                 catch(const Rejected&){
@@ -82,7 +82,19 @@ inline void runJob(At& at,Job& j){
     }else if(j.kind==Task::Submit)j.note=at.sendMessage(j.value);
     else{
         auto before=readState(at,linkInfo());
-        if(j.kind!=Task::Read&&j.kind!=Task::Reconnect){
+        if(j.kind==Task::ResumePlan){
+            auto original=opt::inspect(at.deviceKey);
+            opt::Config live{before.mode,before.mask,before.lock};
+            ensure(j.winner>=0&&before.ready&&before.original==j.survey.allowed&&live.matches(j.survey.expected)&&
+                opt::retained(original,live,before.original,j.survey.targets)==j.winner,L"模块或锁定已变化，请刷新后重试");
+            j.committed=live;j.state=std::move(before);
+            j.note=L"已核对现有锁定，继续后台监测";
+        }else if(j.kind==Task::ClearRecord){
+            opt::clearRestored(at.deviceKey,{before.mode,before.mask,before.lock});
+            j.state=std::move(before);j.note=L"确认原配置已生效，已清除本机恢复记录";
+        }else if(j.kind!=Task::Read&&j.kind!=Task::Reconnect){
+            ensure(!opt::pendingRestore(),L"有保留的锁定或待恢复的配置，请先核对优先级");
+            ensure(calls(at.ask("AT+CLCC")).status<0,L"通话期间暂停修改网络");
             ensure(before.fw==j.state.fw,L"设备已变化，请刷新");
             if(j.kind==Task::Radio)ensure(before.mode==j.state.mode,L"制式已变化，请刷新");
             backup(before);
@@ -139,6 +151,13 @@ void App::dispatch(){
             WaitForMultipleObjects(2,waits,FALSE,INFINITE);continue;
         }
         W error;
+        vector<unique_ptr<Message>> afterInbox;
+        auto announce=[&](unique_ptr<Message> m){
+            // Post the completed inbox before arrivals that supersede that snapshot.
+            if(j&&(j->kind==Task::ReadOnlySms||j->kind==Task::AllSms||j->kind==Task::DeleteSms))
+                afterInbox.push_back(std::move(m));
+            else postSms(std::move(m));
+        };
         try{
             if(j&&j->kind==Task::Reconnect){at.reset();resetVoice();}
             if(!at){
@@ -161,20 +180,23 @@ void App::dispatch(){
                         if(watcher.store.empty())watcher.count(at->query("AT+CPMS?","+CPMS:"));
                         if(autoBody&&f[0]==watcher.store&&at->query("AT+CMGF?","+CMGF:")=="0")*m=at->readSlot(f[1],f[0]);
                     }catch(...){}
-                    postSms(std::move(m));
+                    announce(std::move(m));
                 }
                 auto now=GetTickCount64();
                 if(now>=watcher.next||!notifications.empty()){
                     try{
                         auto used=at->query("AT+CPMS?","+CPMS:");
-                        if(watcher.count(used)&&at->stream.events.empty()&&listening){
-                            auto m=make_unique<Message>();
+                        int count=watcher.count(used);
+                        if(count>0&&at->stream.events.empty()&&listening){
+                            vector<Message> fresh;
                             if(autoBody)try{
                                 at->checkSms();
-                                auto fresh=inbox(at->ask("AT+CMGL=0",15000),watcher.store);
-                                if(!fresh.empty())*m=std::move(fresh.front());
+                                fresh=watcher.recent(inbox(at->ask("AT+CMGL=0",15000),watcher.store),count,now);
                             }catch(const Rejected&){}
-                            postSms(std::move(m));
+                            if(fresh.empty())announce(make_unique<Message>());
+                            // Incoming inserts at the front. Present the newest last.
+                            for(auto it=fresh.rbegin();it!=fresh.rend();++it)
+                                announce(make_unique<Message>(std::move(*it)));
                         }
                     }catch(const Rejected&){}
                     watcher.next=now+(watcher.eventMode?120000:30000);
@@ -185,7 +207,9 @@ void App::dispatch(){
                 opt::loadConfig(at->deviceKey);
                 ensure(opt::config(*at).matches(j->survey.expected),L"配置已变化，优先级监测暂停");
                 j->observation=opt::sample(*at);
-                j->attached=at->query("AT+CGATT?","+CGATT:")=="1";
+                auto attached=at->query("AT+CGATT?","+CGATT:");
+                ensure(attached=="0"||attached=="1",L"无法确认附着状态");
+                j->attached=attached=="1";
             }
             else if(j&&j->kind==Task::Speed){
                 opt::Engine engine{*at,stop.h,cancelTest,[&](opt::Update u){
@@ -205,6 +229,8 @@ void App::dispatch(){
                 }
             }else if(j&&j->kind>=Task::DialCall)voice.run(*at,*j,window);
             else if(j)runJob(*at,*j);
+            if(j&&j->kind==Task::DeleteSms)watcher.erased(j->erase);
+            if(j&&j->gotState)j->record=opt::inspect(at->deviceKey);
             voice.sync(*at,window);
             if(listening||voice.last.status>=0||GetTickCount64()<voice.linger){
                 dispatchEvents();
@@ -233,13 +259,14 @@ void App::dispatch(){
             auto raw=j.release();
             if(!PostMessageW(window,wmDone,0,(LPARAM)raw))delete raw;
         }
+        for(auto& m:afterInbox)postSms(std::move(m));
         if(!error.empty()&&!at&&listening)WaitForMultipleObjects(2,waits,FALSE,8000);
     }
 }
 void App::start(Job j,bool quiet){
     if(busy||quitting||modal){if(!quiet&&busy){note=L"正在访问模块，请稍后重试";redraw();}return;}
     quietRefresh=quiet;
-    busy=true;editingLocked=j.kind!=Task::Read&&j.kind!=Task::Sample;
+    busy=true;editingLocked=!quiet&&j.kind!=Task::Read&&j.kind!=Task::Sample;
     j.state=s;
     if(j.kind==Task::ReadOnlySms||j.kind==Task::AllSms||j.kind==Task::DeleteSms){
         j.store=messageStore();
@@ -270,7 +297,18 @@ void App::notify(bool test,const Message* message){
 }
 void App::updateSms(){
     if(!initialized)return;
+    auto h=ctl[Messages];
+    auto partsAt=[&](int i){return i>=0&&i<int(display.size())?display[i].parts:vector<SmsSlot>{};};
+    auto old=partsAt(selectedMessage);
+    int top=int(SendMessageW(h,LB_GETTOPINDEX,0,0));
+    auto anchor=partsAt(top);
     display=assemble(sms);
+    auto indexOf=[&](const vector<SmsSlot>& parts,int fallback){
+        if(!parts.empty())for(int i=0;i<int(display.size());++i)
+            if(find(display[i].parts.begin(),display[i].parts.end(),parts.front())!=display[i].parts.end())return i;
+        return fallback;
+    };
+    int next=display.empty()?-1:indexOf(old,clamp(selectedMessage,0,int(display.size())-1));
     marked.erase(remove_if(marked.begin(),marked.end(),[&](auto& parts){
         return none_of(display.begin(),display.end(),[&](auto& m){return parts==m.parts;});
     }),marked.end());
@@ -280,7 +318,8 @@ void App::updateSms(){
     SendMessageW(ctl[Messages],LB_RESETCONTENT,0,0);
     for(auto& m:display)SendMessageW(ctl[Messages],LB_ADDSTRING,0,(LPARAM)m.from.c_str());
     if(shown)SendMessageW(ctl[Messages],WM_SETREDRAW,TRUE,0);
-    chooseMessage(display.empty()?-1:0);
+    chooseMessage(next);
+    if(next>=0&&(top>0||batch))SendMessageW(h,LB_SETTOPINDEX,indexOf(anchor,max(top,0)),0);
     InvalidateRect(ctl[Messages],nullptr,FALSE);
     redraw();
 }
@@ -288,15 +327,22 @@ void App::incoming(unique_ptr<Message> m){
     if(!listening||quitting)return;
     ++newCount;lastSms=timestamp();
     notify(false,m.get());
-    if(!m->from.empty()&&!m->parts.empty()&&m->parts.front().store==messageStore()&&showAll){
-        auto same=[&](const Message& p){return p.parts==m->parts;};
-        if(none_of(sms.begin(),sms.end(),same))sms.insert(sms.begin(),std::move(*m));
-        if(sms.size()>128)sms.pop_back();
-        updateSms();
+    if(autoBody&&!m->from.empty()&&!m->parts.empty()&&m->parts.front().store==messageStore()&&showAll){
+        const auto& slot=m->parts.front();
+        auto existing=find_if(sms.begin(),sms.end(),[&](auto& p){
+            return !p.parts.empty()&&p.parts[0].store==slot.store&&p.parts[0].index==slot.index;
+        });
+        if(existing==sms.end()||existing->parts!=m->parts){
+            if(existing!=sms.end())sms.erase(existing);
+            sms.insert(sms.begin(),std::move(*m));
+            if(!loaded&&sms.size()>128)sms.pop_back();
+            updateSms();
+        }
     }
     if(initialized){
         note=L"收到新短信，可在「短信」页查看";
-        if(tab==Sms&&IsWindowVisible(window)&&!composing&&!modal&&!autoBody)loadInbox();
+        // A notification-only event must never implicitly fetch or mark unread messages.
+        if(!autoBody&&tab==Sms)note=L"收到新短信 · 只提醒模式，点击「全部短信」查看";
         InvalidateRect(ctl[Sms],nullptr,FALSE);
     }
     redraw();

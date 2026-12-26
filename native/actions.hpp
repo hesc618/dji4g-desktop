@@ -7,26 +7,32 @@ void App::finish(unique_ptr<Job> j){
     busy=false;editingLocked=false;quietRefresh=false;
     if(j->kind==Task::ObservePlan&&!quitting){
         if(!j->error.empty()){
-            activeAim=-1;KillTimer(window,5);note=L"优先级监测暂停，请核对模块与配置";controls();redraw();
-        }else if(activeAim>=0&&opt::lostService(lossCount,j->attached&&priorities.at(activeAim).accepts(j->observation))&&currentCall.status<0&&!modal){
+            pausePlan();retainedAim=-1;recordVerified=false;recordRestored=false;
+            updateQueue(0,false);note=L"优先级监测暂停，请刷新并核对模块与配置";controls();redraw();
+        }else if(activeAim>=0&&j->attached&&!j->observation.valid()){
+            // Missing engineering data alone is not evidence of a service loss.
+            lossCount=0;
+        }else if(activeAim>=0&&currentCall.status<0&&!modal&&
+                 opt::lostService(lossCount,j->attached&&priorities.at(activeAim).accepts(j->observation))){
             runPriority(activeAim+1);
         }
-        if(busy||(!inboxQueued&&!wantAudio))return;
+        drain();return;
     }
+    if(j->kind==Task::ResumePlan)planFinished(*j);
     if(j->kind==Task::Speed){
         testing=false;recovery=opt::pendingRestore();
         testStatus=j->error.empty()?j->note:j->error;
         planFinished(*j);
-        if(recovery&&activeAim<0)testStatus=L"恢复待核实，请连接原模块后点击「恢复原配置」";
-        if(!j->survey.priority&&!j->survey.recover&&none_of(results.begin(),results.end(),[](auto& r){return r.ok();})&&!recovery)
+        if(recovery&&activeAim<0&&(j->survey.recover||j->survey.changes))testStatus=L"配置待核实，请到「优先级」查看";
+        if(!j->survey.priority&&!j->survey.recover&&none_of(results.begin(),results.end(),[](auto& r){return r.ok();})&&(!recovery||!j->survey.changes))
             testStatus=L"无有效结果 · "+testStatus;
     }
     if(j->kind==Task::Sample&&!quitting){
         record(j->observation);
         if(!j->error.empty())note=j->error;
-        if(!inboxQueued&&!wantAudio)return;
+        drain();return;
     }
-    if(!quitting&&j->kind==Task::UseAudio&&j->error.empty()&&currentCall.status==0)beginSound();
+    if(!quitting&&j->kind==Task::UseAudio&&j->error.empty()&&currentCall.status==0&&sameParty(j->targetCall,currentCall))beginSound();
     if(j->kind==Task::UseAudio&&!j->error.empty())soundInfo=L"通话状态未确认，请重新接入";
     if((j->kind==Task::DialCall||j->kind==Task::AnswerCall)&&!j->error.empty()){audioDeadline=0;wantAudio=false;}
     if(quitting){DestroyWindow(window);return;}
@@ -39,31 +45,46 @@ void App::finish(unique_ptr<Job> j){
         });
         if(changed){
             auto last=sel(Cid);
+            Profile previous;
+            if(last>=0&&last<int(editable.size()))previous=editable[last];
+            auto draft=get(Apn);
             editable=std::move(next);
             items[Cid].clear();select(Cid,-1);
             for(auto& p:editable)add(Cid,L"CID "+wide(p.cid+"     "+p.apn+"   /   "+p.type));
-            select(Cid,last>=0&&last<int(editable.size())?last:0);
-            command(Cid,CBN_SELCHANGE);
+            auto profile=find_if(editable.begin(),editable.end(),[&](auto& p){return p.cid==previous.cid;});
+            select(Cid,profile==editable.end()?0:int(profile-editable.begin()));
+            bool keepDraft=profile!=editable.end()&&profile->apn==previous.apn&&profile->type==previous.type&&
+                           j->kind==Task::Read&&draft!=wide(previous.apn);
+            if(!keepDraft)command(Cid,CBN_SELCHANGE);
         }
         updateAir(j->state,j->kind!=Task::Read&&j->kind!=Task::Speed);
+        bool gainedInbox=!s.ready||s.format!=L"PDU";
         s=std::move(j->state);
+        if(tab==Sms&&gainedInbox&&s.ready&&s.format==L"PDU"&&!loaded)inboxQueued=true;
+        syncRecord(j->record);
         if(!s.ready&&(!sms.empty()||loaded))command(Clear,0);
         if(IsWindowVisible(window)&&rates.index!=s.link.index)rates.sample(s.link.index);
     }
+    if(!j->gotState&&(j->kind==Task::ResumePlan||j->kind==Task::ClearRecord||
+        (j->kind==Task::Speed&&(j->survey.changes||j->survey.recover))))syncRecord({opt::pendingRestore()});
     if(j->error.empty()){
         if(j->kind==Task::Submit)set(Body,L"");
         if(j->kind==Task::ReadOnlySms||j->kind==Task::AllSms||j->kind==Task::DeleteSms){
             loaded=true;capacity=j->capacity;showAll=j->all;
             if(j->store=="ME")s.storage=capacity;
             sms=std::move(j->messages);
-            updateSms();newCount=0;InvalidateRect(ctl[Sms],nullptr,FALSE);
+            updateSms();if(showAll)newCount=0;InvalidateRect(ctl[Sms],nullptr,FALSE);
         }
-        if(!silent||note.empty())note=j->note;
+        if(!silent||note.empty()){
+            note=j->note;
+            if((j->kind==Task::Read||j->kind==Task::Reconnect)&&recovery)
+                note+=L"    ·    "+planLabel()+L"（频段与小区 → 优先级）";
+        }
     }else{
         note=j->error;
         if(j->kind==Task::DeleteSms){command(Clear,0);inboxQueued=tab==Sms;}
-        if(j->kind==Task::Read){
-            s={};rates={};command(Clear,0);
+        if(j->kind==Task::Read||j->kind==Task::Reconnect){
+            s={};syncRecord({opt::pendingRestore()});rates={};command(Clear,0);
             editable.clear();items[Cid].clear();select(Cid,-1);
             set(Apn,L"");select(Mode,-1);updateAir(s,true);
         }
@@ -75,13 +96,86 @@ void App::finish(unique_ptr<Job> j){
         if(tab==Sms){auto storage=rc(234,547,177,30);InvalidateRect(window,&storage,FALSE);}
         if(tab==Voice){auto sim=rc(342,119,213,30);InvalidateRect(window,&sim,FALSE);}
     }else redraw();
-    if(wantAudio&&currentCall.status==0&&!bridge&&!modal){
-        wantAudio=false;voiceAction(AttachAudio,0);
+    drain();
+}
+// Coalesce timer requests into single flags. A one-second signal sample must
+// never starve the full status read or the independent priority watchdog.
+void App::drain(){
+    if(!initialized||busy||quitting||modal)return;
+    if(queuedCallAction){
+        int id=queuedCallAction;queuedCallAction=0;
+        if(currentCall.status>=0&&sameParty(queuedParty,currentCall)&&
+           (id==Hang||currentCall.status==queuedParty.status))voiceAction(id,0);
+        if(busy)return;
     }
-    if(inboxQueued&&tab==Sms)loadInbox();
+    if(wantAudio){
+        wantAudio=false;
+        if(currentCall.status==0&&!bridge&&sameParty(expectedAudio,currentCall))voiceAction(AttachAudio,0);
+        if(busy)return;
+    }
+    bool front=IsWindowVisible(window)&&!IsIconic(window);
+    if(deferredButton){
+        int id=deferredButton;deferredButton=0;
+        HWND button=ctl.at(id);
+        if(front&&IsWindowVisible(button)&&IsWindowEnabled(button))command(id,BN_CLICKED);
+        if(busy)return;
+    }
+    if(inboxQueued&&tab==Sms&&front){
+        loadInbox();if(busy)return;
+    }
+    if(observeDue&&currentCall.status<0&&!testing){
+        observeDue=false;
+        if(activeAim>=0){observePlan();if(busy)return;}
+    }
+    if(readDue&&front&&autoRead){
+        readDue=false;start(Job{},true);
+    }
+}
+bool App::shortcut(const MSG& msg){
+    if(!initialized||modal||quitting||(msg.message!=WM_KEYDOWN&&msg.message!=WM_SYSKEYDOWN))return false;
+    HWND h=msg.hwnd;
+    if(h!=window&&!IsChild(window,h))return false;
+    int id=GetDlgCtrlID(h);
+    bool repeated=(msg.lParam&(1L<<30))!=0;
+    bool alt=(msg.lParam&(1L<<29))!=0;
+    if(msg.wParam==VK_F5&&!alt){
+        if(!repeated&&IsWindowEnabled(ctl[Refresh]))command(Refresh,0);
+        return true;
+    }
+    if(msg.wParam==VK_ESCAPE&&!alt){
+        if(repeated)return true;
+        if(tab==Voice&&testOpen)leaveTest();
+        else if(tab==Air&&orderOpen)command(Priority,0);
+        else if(tab==Sms&&batch)command(Batch,0);
+        else if(tab==Sms&&composing)command(Compose,0);
+        else if(tab==Optimize&&ranking&&!testing)command(LiveGraph,0);
+        else return false;
+        if(!IsWindowVisible(h))SetFocus(ctl[tab]);
+        return true;
+    }
+    if(h==window||!IsWindowEnabled(h)||!(GetWindowLongPtrW(h,GWL_STYLE)&WS_VISIBLE))return false;
+    if(hasMenu(id)&&((msg.wParam==VK_F4&&!alt)||(msg.wParam==VK_DOWN&&alt))){
+        if(!repeated)command(id,BN_CLICKED);
+        return true;
+    }
+    if(msg.wParam==VK_RETURN&&!alt){
+        wchar_t cls[20]{};
+        if(GetClassNameW(h,cls,20)&&_wcsicmp(cls,L"Button")==0){
+            if(!repeated)SendMessageW(h,BM_CLICK,0,0);
+            return true;
+        }
+    }
+    return false;
 }
 void App::command(int id,int code){
     if((id>=Overview&&id<=Options)||id==Air||id==Diagnostics||id==Voice||id==Optimize||id==People){page(id);return;}
+    // A visible action can be clicked while a background read is finishing.
+    // Defer the UI action, not a confirmed write. Re-evaluate eligibility and
+    // show the normal dialog only if this button is still on screen.
+    if(code==BN_CLICKED&&!modal&&busy&&quietRefresh&&
+       (id==Begin||id==UndoPlan||(id==RunPlan&&activeAim<0)||id==LoadRead||id==LoadAll||id==Reconnect||id==Dial)){
+        deferredButton=id;note=L"后台读取完成后继续当前操作";redraw();return;
+    }
     auto confirm=[&](const W& message){
         modal=true;
         int result=MessageBoxW(window,message.c_str(),L"DJI 4G",MB_OKCANCEL|MB_ICONINFORMATION);
@@ -91,16 +185,17 @@ void App::command(int id,int code){
         Job j;
         if((id>=Directory&&id<=BookSms)||id==SaveSender){peopleAction(id,code);return;}
         if(id>=Priority&&id<=UndoPlan){priorityAction(id,code);return;}
-        if((id==Route||id==Mode||id==Cid||id==PickCell||id==Mic||id==Speaker||id==Scope||id==Repeats||id==MessageStore||id==TestIn||id==TestOut)&&code==BN_CLICKED){pick(id);return;}
+        if(picker(id)&&code==BN_CLICKED){pick(id);return;}
         if(id>=DeviceTests&&id<=RescanAudio){testCommand(id,code);return;}
         if(id>=Voice&&id<Optimize){voiceAction(id,code);return;}
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
         case RouteHelp:{
-            if(busy||currentCall.status>=0||testing)return;
+            if((busy&&!quietRefresh)||currentCall.status>=0||testing)return;
             int choice=popup(RouteHelp,{L"查看模块语音状态",L"从本地 APK 启动语音桥…",L"停止本工具的语音桥"});
             if(choice<0)return;
+            if(currentCall.status>=0||testing)return;
             if(choice==1&&!confirm(L"将核对已授权的 QDC507，在模块内存中加载所选 APK 的第三方驱动，可能短暂断网。请只使用可信文件。"))return;
             W path=exePath();path.resize(path.find_last_of(L"\\")+1);
             W script=path+L"VoiceRoute.ps1";
@@ -132,9 +227,12 @@ void App::command(int id,int code){
             modal=true;auto ok=GetSaveFileNameW(&of);modal=false;
             if(ok){saveFile(path,of.nFilterIndex==2?s.report():s.json());note=L"已导出参数快照";redraw();}
             break;}
+        case Mode:case Apn:
+            if(code==CBN_SELCHANGE||code==EN_CHANGE)radioControls();
+            break;
         case Cid:
             if(code==CBN_SELCHANGE){
-                int i=sel(Cid);set(Apn,i>=0&&i<int(editable.size())?wide(editable[i].apn):L"");
+                int i=sel(Cid);set(Apn,i>=0&&i<int(editable.size())?wide(editable[i].apn):L"");radioControls();
             }
             break;
         case SetMode:{
@@ -158,7 +256,7 @@ void App::command(int id,int code){
             if(code==CBN_SELCHANGE){command(Clear,0);loadInbox();}break;
         case Batch:batch=!batch;marked.clear();smsControls();InvalidateRect(ctl[Messages],nullptr,FALSE);redraw();break;
         case MarkAll:{
-            bool all=marked.size()==display.size();marked.clear();
+            bool all=allMarked();marked.clear();
             if(!all)for(auto& m:display)if(!m.parts.empty())marked.push_back(m.parts);
             smsControls();InvalidateRect(ctl[Messages],nullptr,FALSE);redraw();break;}
         case RemoveSms:removeSms();break;
@@ -169,12 +267,6 @@ void App::command(int id,int code){
             if(code==LBN_SELCHANGE){
                 auto i=SendMessageW(ctl[Messages],LB_GETCURSEL,0,0);
                 if(i>=0&&size_t(i)<display.size()){
-                    if(batch){
-                        auto& parts=display[i].parts;
-                        auto it=find(marked.begin(),marked.end(),parts);
-                        if(it!=marked.end())marked.erase(it);else if(!parts.empty())marked.push_back(parts);
-                        InvalidateRect(ctl[Messages],nullptr,FALSE);
-                    }
                     composing=false;chooseMessage(int(i));newCount=0;InvalidateRect(ctl[Sms],nullptr,FALSE);}
             }
             break;
@@ -189,7 +281,7 @@ void App::command(int id,int code){
     }catch(const W& e){note=e;redraw();}
 }
 void App::timers(){
-    KillTimer(window,1);KillTimer(window,2);
+    KillTimer(window,1);KillTimer(window,2);readDue=false;
     if(IsWindowVisible(window)&&!IsIconic(window)){
         SetTimer(window,1,1000,nullptr);
         if(autoRead)SetTimer(window,2,15000,nullptr);
@@ -201,7 +293,7 @@ void App::show(){
     ShowWindow(window,SW_RESTORE);
     if(!IsWindowVisible(window))ShowWindow(window,SW_SHOW);
     SetForegroundWindow(window);
-    if(hidden){rates={};timers();if(!busy)start();if(tab==Sms)inboxQueued=true;}
+    if(hidden){rates={};timers();if(tab==Sms)inboxQueued=true;if(!busy)start();else readDue=autoRead;}
 }
 void App::addTray(){
     tray.cbSize=sizeof tray;tray.hWnd=window;tray.uID=1;tray.uFlags=NIF_ICON|NIF_MESSAGE|NIF_TIP;
@@ -214,6 +306,7 @@ void App::addTray(){
     else KillTimer(window,3);
 }
 void App::hide(){
+    deferredButton=0;
     if(testOpen)leaveTest();
     if(!trayOK){addTray();if(!trayOK){quit();return;}}
     ShowWindow(window,SW_HIDE);timers();
@@ -225,14 +318,17 @@ void App::quit(){
     else DestroyWindow(window);
 }
 void App::trayMenu(){
-    auto menu=CreatePopupMenu();POINT p;GetCursorPos(&p);
+    if(modal||quitting)return;
+    auto menu=CreatePopupMenu();if(!menu)return;
+    POINT p;GetCursorPos(&p);
     AppendMenuW(menu,MF_STRING,1,L"打开 DJI 4G");
     AppendMenuW(menu,MF_STRING|(autoStart?MF_CHECKED:0),2,L"登录后启动");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,3,L"退出");
     SetForegroundWindow(window);
-    int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_RIGHTBUTTON,p.x,p.y,0,window,nullptr);
-    DestroyMenu(menu);
+    modal=true;
+    int id=TrackPopupMenu(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_WORKAREA|TPM_RIGHTBUTTON,p.x,p.y,0,window,nullptr);
+    DestroyMenu(menu);modal=false;
     PostMessageW(window,WM_NULL,0,0);
     if(id==1)show();else if(id==2)command(Launch,0);else if(id==3)quit();
 }

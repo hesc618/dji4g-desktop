@@ -8,7 +8,7 @@ void App::paintList(const DRAWITEMSTRUCT& d){
         if(d.itemID>=priorities.size())return;
         auto a=priorities[d.itemID];
         title=a.band?L"LTE  "+a.label():L"EARFCN  "+to_wstring(a.f)+(a.p>=0?L"    ·    PCI  "+to_wstring(a.p):L"");
-        sub=int(d.itemID)==activeAim?L"当前驻留":a.band?L"频段":a.p<0?L"同频小区":L"指定小区";
+        sub=int(d.itemID)==activeAim?L"监测中":int(d.itemID)==retainedAim?L"锁定已保留 · 监测暂停":a.band?L"频段":a.p<0?L"同频小区":L"指定小区";
         badge=to_wstring(d.itemID+1);
     }else{
         if(d.itemID>=rows.size())return;
@@ -32,18 +32,24 @@ void App::drawButton(const DRAWITEMSTRUCT& d){
     bool primary=(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
     int w=MulDiv(d.rcItem.right,96,dpi),h=MulDiv(d.rcItem.bottom,96,dpi);
     Canvas c{d.hDC};
-    c.fill(0,0,w,h,menu?nav:id<=Export?bg:white);
+    c.box(d.rcItem,menu?nav:id<=Export?bg:white);
     auto label=get(id);
-    if(id==Route||id==Mode||id==Cid||id==PickCell||id==Mic||id==Speaker||id==Scope||id==Repeats||id==MessageStore||id==TestIn||id==TestOut){
-        c.fill(0,0,w,h,disabled?bg:white,8,down?accent:RGB(189,208,218));
+    auto chevron=[&](COLORREF color){
+        auto pen=CreatePen(PS_SOLID,max(1,px(2)),color);
+        auto old=SelectObject(d.hDC,pen);
+        POINT v[]={{px(w-24),px(h/2-2)},{px(w-19),px(h/2+3)},{px(w-14),px(h/2-2)}};
+        Polyline(d.hDC,v,3);SelectObject(d.hDC,old);DeleteObject(pen);
+    };
+    if(picker(id)){
+        c.box(d.rcItem,disabled?bg:white,8,down?accent:RGB(189,208,218));
         c.text(label,13,0,w-49,h,14,disabled?muted:ink);
-        c.text(L"⌄",w-36,-4,25,h,20,accent,500,DT_CENTER);
+        chevron(disabled?muted:accent);
     }else if(id>=FirstBand){
         bool on=hasBand(selectedBands,id-FirstBand);
-        c.fill(0,0,w,h,on?RGB(218,245,237):white,8,on?RGB(91,185,159):faint);
+        c.box(d.rcItem,on?RGB(218,245,237):white,8,on?RGB(91,185,159):faint);
         c.text(label,0,0,w,h,14,on?accent:muted,on?600:400,DT_CENTER);
     }else if(menu){
-        if(active||down)c.fill(0,0,w,h,RGB(31,67,79),10);
+        if(active||down)c.box(d.rcItem,RGB(31,67,79),10);
         COLORREF color=active?mint:RGB(193,211,221);
         HGDIOBJ old=SelectObject(d.hDC,GetStockObject(DC_PEN));
         SetDCPenColor(d.hDC,color);
@@ -68,12 +74,13 @@ void App::drawButton(const DRAWITEMSTRUCT& d){
         }
         SelectObject(d.hDC,old);
         c.text(label,50,0,w-55,h,15,color,active?600:400);
-        if(id==Sms&&newCount){c.fill(113,11,31,23,accent,11);c.text(to_wstring(newCount),113,11,31,23,12,white,600,DT_CENTER);}
+        if(id==Sms&&newCount){c.fill(113,11,31,23,accent,11);c.text(newCount>99?L"99+":to_wstring(newCount),113,11,31,23,12,white,600,DT_CENTER);}
     }else{
-        c.fill(0,0,w,h,disabled?RGB(236,241,244):down?RGB(22,89,89):primary?accent:white,8,
+        c.box(d.rcItem,disabled?RGB(236,241,244):down?RGB(22,89,89):primary?accent:white,8,
             primary&&!disabled?CLR_INVALID:RGB(207,220,227));
-        c.text(label,0,0,w,h,id>=Pad&&id<Optimize?19:13,disabled?RGB(140,158,169):primary||down?white:(id==DeletePerson||id==ForgetCalls||id==TestStop||id==CancelTest||id==RemoveSms||id==ExitApp||id==Hang)?RGB(176,64,55):ink,550,DT_CENTER);
+        c.text(label,0,0,w-(hasMenu(id)?22:0),h,id>=Pad&&id<Optimize?19:13,disabled?RGB(140,158,169):primary||down?white:(id==DeletePerson||id==ForgetCalls||id==TestStop||id==CancelTest||id==RemoveSms||id==ExitApp||id==Hang)?RGB(176,64,55):ink,550,DT_CENTER);
     }
+    if(hasMenu(id)&&!picker(id))chevron(disabled?muted:down?white:id==RemoveSms?RGB(176,64,55):accent);
     if((d.itemState&ODS_FOCUS)&&!(d.itemState&ODS_NOFOCUSRECT)){
         auto r=rc(4,4,w-8,h-8);DrawFocusRect(d.hDC,&r);
     }
@@ -89,7 +96,7 @@ void App::paint(Canvas c){
     c.text(s.time.empty()?L"等待模块":s.model+L"   ·   USB",43,600,134,31,13,white);
     W title=tab==People?L"联系人与通话":tab==Optimize?L"信号优化中心":tab==Overview?L"设备概览":tab==Sms?L"SIM 与短信":tab==Voice?(testOpen?L"通话设备测试":L"电话"):tab==Network?L"网络设置":tab==Air?L"频段与小区":tab==Diagnostics?L"诊断与恢复":L"偏好设置";
     c.text(title,215,23,300,43,25,ink,700);
-    c.text(s.time.empty()?L"等待连接":s.link.route+L"    ·    "+s.time+L" 更新",216,62,516,22,12,muted);
+    c.text(s.time.empty()?L"等待连接":s.link.route+L"    ·    "+s.time+L" 更新",216,67,516,20,12,muted);
     if(tab==People)peoplePage(c);
     else if(tab==Optimize)optimizerPage(c);
     else if(tab==Overview){
@@ -134,7 +141,7 @@ void App::paint(Canvas c){
         c.card(215,103,752,171);
         c.text(L"蜂窝网络制式",238,119,320,31,17,ink,600);
         c.text(L"当前   "+s.modeText(),238,151,330,27,13,accent);
-        c.text(L"更换制式时可能暂时断网，保存后自动核对结果。",238,233,555,24,13,muted);
+        c.text(recovery?L"保留了配置，请到「频段与小区 → 优先级」核对。":L"切换制式可能暂时断网，保存后自动核对。",238,233,375,24,13,muted);
         c.row(L"USB 模式",s.usbnet==L"3"?L"RNDIS  ·  3":s.usbnet,654,133,281);
         c.row(L"管理端口",s.time.empty()?L"—":L"MI_04  ·  WinUSB",654,167,281);
         c.row(L"当前频段",s.band,654,201,281);
@@ -143,7 +150,7 @@ void App::paint(Canvas c){
         c.text(L"连接配置",238,350,218,26,13,muted);
         c.text(L"APN",496,350,175,26,13,muted);
         c.fill(492,381,267,39,white,6,faint);
-        c.text(L"保存时保留 IP 类型。激活中的连接可能拒绝修改。",238,433,639,26,13,muted);
+        c.text(currentCall.status>=0?L"通话期间暂停修改网络。":recovery?L"保留配置期间暂停写入，恢复后可编辑接入点。":L"保存时保留 IP 类型。激活中的连接可能拒绝修改。",238,433,639,26,13,muted);
         c.fill(238,474,699,1,faint);
         W active,idle;
         for(auto& p:s.list)(p.active?active:idle)+=wide(p.cid+"  "+p.apn+"       ");
@@ -157,14 +164,14 @@ void App::paint(Canvas c){
         c.text(L"LTE 频段",238,114,142,34,17,ink,600);
         c.text(L"已选 "+to_wstring(bands(selectedBands).size())+L" 个     ·     当前 "+s.band,390,117,335,31,13,accent);
         c.text(L"生效掩码    "+wide(s.mask),239,272,419,25,13,ink);
-        c.text(L"恢复值来自本机首次读取的完整频段配置",239,298,420,20,12,muted);
+        c.text(recovery?planLabel()+L"  ·  在右上角「优先级」中管理":L"恢复值来自本机首次读取的频段配置",239,298,420,20,12,muted);
         c.card(215,343,752,253);
         c.text(L"LTE 小区",238,353,135,31,17,ink,600);
         c.text(L"锁定状态    "+s.lock.label(),422,354,514,28,14,accent,500,DT_RIGHT);
         c.text(L"频点  EARFCN",239,432,189,28,12,muted);
         c.text(L"小区  PCI",458,432,123,28,12,muted);
         c.fill(239,467,198,36,white,8,faint);c.fill(458,467,141,36,white,8,faint);
-        c.text(L"添加后在右上角调整顺序",736,532,203,36,13,accent,500,DT_RIGHT);
+        c.text(recovery?L"配置保留中，暂停编辑":L"添加后在右上角调整顺序",736,532,203,36,13,accent,500,DT_RIGHT);
     }else if(tab==Diagnostics){
         c.card(215,103,752,156);
         c.text(L"短信与来电",239,120,149,34,17,ink,600);
@@ -188,12 +195,12 @@ void App::paint(Canvas c){
         c.text(L"仅当前 Windows 用户生效。单击托盘图标打开窗口。",239,167,546,28,13,muted);
         c.fill(239,207,697,1,faint);
         c.text(L"窗口打开时自动读取",239,216,461,33,16,ink,600);
-        c.text(L"每 15 秒更新状态。隐藏后仅监听短信和来电，可在诊断页暂停。",239,251,552,28,13,muted);
+        c.text(L"每 15 秒更新。隐藏后暂停刷新，已启用的通知与优先级监测继续运行。",239,251,552,28,13,muted);
         c.card(215,332,752,131);
         c.text(L"配置备份",239,355,398,33,16,ink,600);
         c.text(L"修改制式、APN、频段或小区前自动保存，不含短信。",239,392,484,30,13,muted);
         c.card(215,479,752,117);
-        c.text(L"DJI 4G   ·   2.4.0",239,495,400,35,16,ink,600);
+        c.text(L"DJI 4G   ·   2.4.1",239,495,400,35,16,ink,600);
         c.text(L"Windows x64    /    WinUSB    /    退出后停止托盘常驻",239,533,525,26,13,muted);
     }
     c.text(note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);

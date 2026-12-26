@@ -159,7 +159,7 @@ struct Engine {
                     ensure(radio.read().matches(plan.expected),L"已暂停优先级，当前配置与上次结果不符");
                     armed=true;
                 }else if(plan.changes){
-                    ensure(!pendingRestore(),L"请先恢复上次测试的配置");
+                    ensure(!pendingRestore(),L"请先核对优先级或恢复记录");
                     auto live=readState(at,linkInfo());
                     old=radio.read();
                     ensure(old.known()&&old.lock.status==0&&old.matches({j.state.mode,j.state.mask,j.state.lock})&&live.fw==j.state.fw,L"配置已变化或待生效，请刷新后再试");
@@ -175,7 +175,7 @@ struct Engine {
                     }
                     }
                     check();
-                    backup(live);saveConfig(old,at.deviceKey);armed=true;
+                    backup(live);saveConfig(old,at.deviceKey,plan.priority?Purpose::Priority:Purpose::Survey);armed=true;
                 }
                 step=plan.cursor;
                 for(auto aim:plan.targets){

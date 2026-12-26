@@ -7,6 +7,7 @@
 !/docs/PROJECT.md
 !/docs/HANDOVER.md
 !/docs/AUDIT.md
+!/docs/TESTING.md
 !/native/
 /native/*
 !/native/*.hpp
@@ -21,6 +22,7 @@
 !/tests/
 /tests/*
 !/tests/AudioSimulation.cpp
+!/tests/DesktopRegression.cpp
 !/tests/SmsSimulation.hpp
 !/tests/UiFixture.cpp
 !/tools/

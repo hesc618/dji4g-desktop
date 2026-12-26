@@ -1,6 +1,33 @@
 #pragma once
 #include "window.hpp"
 
+void App::radioControls(){
+    bool writable=(!busy||quietRefresh)&&!testing&&!recovery&&activeAim<0&&currentCall.status<0;
+    bool canEdit=!editingLocked&&!recovery&&!testing;
+    enabled(Mode,canEdit&&s.mode>=0);
+    enabled(SetMode,writable&&s.mode>=0&&sel(Mode)>=0&&sel(Mode)!=s.mode);
+    enabled(RestoreMode,writable&&s.mode>0);
+    enabled(Cid,!editingLocked&&!editable.empty());
+    int cid=sel(Cid);
+    bool haveProfile=cid>=0&&cid<int(editable.size());
+    enabled(Apn,canEdit&&haveProfile);
+    enabled(SetApn,writable&&haveProfile&&get(Apn)!=wide(editable[cid].apn));
+    bool supported=!s.mask.empty()&&!s.original.empty();
+    bool chosen=!selectedBands.empty()&&selectedBands!="0";
+    enabled(SelectNone,canEdit&&supported&&chosen);
+    enabled(SelectAll,canEdit&&supported&&selectedBands!=s.original);
+    for(auto it=ctl.lower_bound(FirstBand);it!=ctl.end();++it)enabled(it->first,canEdit&&supported);
+    enabled(ApplyBands,writable&&supported&&chosen&&s.lock.action<=0&&selectedBands!=s.mask);
+    enabled(ResetBands,writable&&supported&&s.mask!=s.original);
+    enabled(PickCell,!editingLocked&&!choices.empty());
+    enabled(Freq,canEdit&&s.lock.action>=0);enabled(Pci,canEdit&&s.lock.action>=0);
+    auto val=[&](int id,int limit){auto v=get(id);return number(string(v.begin(),v.end()),limit);};
+    int f=val(Freq,262143),p=val(Pci,503);
+    bool canLock=writable&&s.lock.action>=0&&s.mode==3&&f>=0;
+    enabled(LockFreq,canLock&&!s.lock.matches({1,f}));
+    enabled(LockCell,canLock&&p>=0&&!s.lock.matches({2,f,p}));
+    enabled(Unlock,writable&&s.lock.action>0);
+}
 void App::updateAir(const State& next,bool reset){
     if(next.original!=bandPool){
         for(auto i=ctl.lower_bound(FirstBand);i!=ctl.end();){
@@ -18,6 +45,9 @@ void App::updateAir(const State& next,bool reset){
         selectedBands=next.mask;
         for(auto i=ctl.lower_bound(FirstBand);i!=ctl.end();++i)InvalidateRect(i->second,nullptr,FALSE);
     }
+    if(next.time.empty()||next.fw!=s.fw){
+        manualCell=false;set(Freq,L"");set(Pci,L"");
+    }
     auto old=sel(PickCell);
     Cell last;
     if(old>=0&&old<int(choices.size()))last=choices[old];
@@ -31,14 +61,19 @@ void App::updateAir(const State& next,bool reset){
         index=choices.empty()?-1:0;
         if(index>=0){
             set(Freq,to_wstring(choices[0].freq));set(Pci,to_wstring(choices[0].pci));
-        }
+        }else{set(Freq,L"");set(Pci,L"");}
     }
     select(PickCell,index);
 }
 void App::extra(int id,int code){
     if(id==Compose||id==Reply){
+        if(id==Reply){
+            if(batch||selectedMessage<0||selectedMessage>=int(display.size()))return;
+            W number=display[selectedMessage].from;
+            if(!canRetarget(number))return;
+            set(Phone,number);
+        }
         composing=id==Reply||!composing;
-        if(id==Reply&&selectedMessage>=0&&selectedMessage<int(display.size()))set(Phone,display[selectedMessage].from);
         smsControls();redraw();
         if(composing)SetFocus(ctl[id==Reply?Body:Phone]);
         return;
@@ -57,15 +92,16 @@ void App::extra(int id,int code){
             set(Freq,to_wstring(choices[i].freq));set(Pci,to_wstring(choices[i].pci));
             manualCell=true;
         }
-        return;
+        radioControls();priorityControls();return;
     }
-    if((id==Freq||id==Pci)&&code==EN_CHANGE&&GetFocus()==ctl[id]){
-        manualCell=true;select(PickCell,-1);return;
+    if((id==Freq||id==Pci)&&code==EN_CHANGE){
+        if(GetFocus()==ctl[id]){manualCell=true;select(PickCell,-1);}
+        radioControls();priorityControls();return;
     }
     if(id>=FirstBand||id==SelectAll||id==SelectNone){
         selectedBands=id==SelectAll?bandPool:id==SelectNone?"0":flipBand(selectedBands,id-FirstBand);
         for(auto i=ctl.lower_bound(FirstBand);i!=ctl.end();++i)InvalidateRect(i->second,nullptr,FALSE);
-        redraw();return;
+        radioControls();priorityControls();redraw();return;
     }
     if(id==Watch){
         DWORD on=listening?0:1;
@@ -94,7 +130,11 @@ void App::extra(int id,int code){
     }
     Job j;W prompt;
     if(id==Reconnect){j.kind=Task::Reconnect;start(std::move(j));return;}
-    if(id==RestoreMode){select(Mode,0);command(SetMode,0);return;}
+    if(id==RestoreMode){
+        int before=sel(Mode);select(Mode,0);command(SetMode,0);
+        if(!busy)select(Mode,before);
+        radioControls();return;
+    }
     if(id==ApplyBands||id==ResetBands){
         j.kind=Task::Band;
         j.value=id==ResetBands?s.original:selectedBands;

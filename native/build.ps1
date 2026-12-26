@@ -22,6 +22,10 @@ $libs=@('-lsetupapi','-lwinusb','-lcfgmgr32','-liphlpapi','-lws2_32','-lshell32'
     if($LASTEXITCODE){throw 'audio simulation build failed'}
     & "$dir\AudioSimulation.exe"
     if($LASTEXITCODE){throw 'audio simulation failed'}
+    & $cc @opts ..\tests\DesktopRegression.cpp -o "$dir\DesktopRegression.exe" @libs
+    if($LASTEXITCODE){throw 'desktop regression build failed'}
+    & "$dir\DesktopRegression.exe"
+    if($LASTEXITCODE){throw 'desktop regression failed'}
     & $cc @opts ..\tools\CloseVoiceUsb.cpp -o "$dir\CloseVoiceUsb.exe" @libs
     if($LASTEXITCODE){throw 'USB maintenance utility build failed'}
     & $cc @opts main.cpp "$dir\app.res.o" -municode -mwindows -o "$dir\DJI4G.exe" @libs

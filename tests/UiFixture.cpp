@@ -20,7 +20,7 @@ static LRESULT CALLBACK fixture(HWND h,UINT m,WPARAM w,LPARAM l){
     }
     if(m==WM_CLOSE){DestroyWindow(h);return 0;}
     if(m==WM_DESTROY){PostQuitMessage(0);return 0;}
-    if(m==WM_COMMAND&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
+    if(m==WM_COMMAND&&w!=Overview&&w!=Options&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
     return wndProc(h,m,w,l);
 }
 int main(){
@@ -31,13 +31,16 @@ int main(){
     if(!RegisterClassW(&wc))return 1;
     auto h=CreateWindowW(wc.lpszClassName,L"UI fixture",WS_POPUP|WS_CLIPCHILDREN,-5000,-5000,px(width),px(height),nullptr,nullptr,inst,&a);
     if(!h)return 2;
-    a.init();a.modal=true;
+    a.init();a.modal=true;a.recovery=false;a.ranking=false;
     State s;
     s.sim=L"已就绪";s.phone=L"+12025550123";s.model=L"QDC507";s.ready=true;s.mode=3;
     s.time=L"19:43:25";s.storage=L"ME    4 / 23";s.format=L"PDU";s.link.route=L"IPv4 + IPv6    WLAN";
     s.mask=s.original="42000001E20B0E18DF";s.band=L"LTE BAND 3";s.lock.action=0;
     s.cells={{1300,43,L"-107",L"-12",true},{1300,35,L"-111",L"-14"},{1350,43,L"-109",L"-8"},{1400,35,L"-116",L"-9"}};
-    a.updateAir(s,true);a.s=s;
+    s.carrier=L"示例运营商";s.channel=L"1300";s.tech=L"FDD LTE";s.signal={L"-95",L"-9",L"-62",L"21"};
+    s.reg=L"本地注册";s.attached=L"已附着";s.fw=L"Fixture";s.usbnet=L"3";s.lock.status=0;
+    s.list={{"1","IPV4V6","demo",true},{"3","IP","example"}};
+    auto j=make_unique<Job>();j->gotState=true;j->state=s;a.finish(std::move(j));
     a.sms={{L"54321",L"2025-01-15 19:36",L"本月流量使用提醒\n\n您的套餐剩余流量为 12.6 GB，使用情况可在营业厅查询。",true},
         {L"12345",L"2025-01-15 18:10",L"预约成功，明天下午见。"},
         {L"54321",L"2025-01-14 09:00",L"欢迎使用移动网络。"}};
@@ -50,7 +53,7 @@ int main(){
     if(a.selectedMessage!=0||a.get(Detail)!=L"本月流量使用提醒\r\n\r\n您的套餐剩余流量为 12.6 GB，使用情况可在营业厅查询。")return 3;
     a.command(Batch,0);a.command(MarkAll,0);
     if(a.marked.size()!=3||!a.checked(1))return 6;
-    a.command(Messages,LBN_SELCHANGE);
+    a.toggleMark(0);
     if(a.marked.size()!=2||a.checked(0))return 7;
     reverse(a.sms.begin(),a.sms.end());a.updateSms();
     if(a.checked(2)||!a.checked(0))return 8;

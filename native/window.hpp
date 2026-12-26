@@ -18,11 +18,20 @@ constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,w
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
 enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,FirstBand=300};
-enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,DialCall,AnswerCall,DropCall,Tone,CallCheck,UseAudio};
+inline bool picker(int id){
+    switch(id){
+        case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
+        case Scope:case Repeats:case MessageStore:case TestIn:case TestOut:return true;
+        default:return false;
+    }
+}
+inline bool hasMenu(int id){return picker(id)||id==RouteHelp||id==RemoveSms;}
+enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,ResumePlan,ClearRecord,DialCall,AnswerCall,DropCall,Tone,CallCheck,UseAudio};
 struct Job{
     Task kind=Task::Read;
     int mode=-1;
     Lock target;
+    Call targetCall;
     Profile profile;
     string value;
     State state;
@@ -31,6 +40,7 @@ struct Job{
     int winner=-1;
     bool attached=false;
     opt::Config committed;
+    opt::Record record;
     vector<Message> messages;
     vector<SmsSlot> erase;
     string store="ME";
@@ -78,7 +88,7 @@ inline RECT rc(int x,int y,int w,int h){return {px(x),px(y),px(x+w),px(y+h)};}
 struct Fonts {
     map<pair<int,int>,HFONT> cache;
     HFONT operator()(int size,int bold=400){
-        auto& f=cache[{size,bold}];
+        auto& f=cache[{px(size),bold}];
         if(!f)f=CreateFontW(-px(size),0,0,0,bold,FALSE,FALSE,FALSE,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,L"Microsoft YaHei UI");
         return f;
     }
@@ -88,7 +98,9 @@ inline Fonts font;
 struct Canvas{
     HDC dc;
     void fill(int x,int y,int w,int h,COLORREF c,int radius=0,COLORREF border=CLR_INVALID){
-        auto r=rc(x,y,w,h);
+        box(rc(x,y,w,h),c,radius,border);
+    }
+    void box(RECT r,COLORREF c,int radius=0,COLORREF border=CLR_INVALID){
         SetDCBrushColor(dc,c);SetDCPenColor(dc,border);
         auto old=SelectObject(dc,GetStockObject(DC_BRUSH));
         auto line=SelectObject(dc,GetStockObject(border==CLR_INVALID?NULL_PEN:DC_PEN));
@@ -179,6 +191,10 @@ struct App{
     W capacity;
     string messageStore()const{return chosen.count(MessageStore)&&chosen.at(MessageStore)==1?"SM":"ME";}
     void removeSms();
+    bool canRetarget(const W& number);
+    bool allMarked()const;
+    void toggleMark(int index);
+    static LRESULT CALLBACK inboxKeys(HWND,UINT,WPARAM,LPARAM,UINT_PTR,DWORD_PTR);
     atomic<bool> autoBody{true};
     void smsControls();
     void chooseMessage(int index);
@@ -194,8 +210,12 @@ struct App{
     W watchLabel=L"正在连接",lastSms=L"尚未收到新短信";
     int newCount=0;
     bool voiceToast=false;
-    bool inboxQueued=false,quietRefresh=false;
-    Call currentCall;
+    bool inboxQueued=false,quietRefresh=false,readDue=false,observeDue=false;
+    int queuedCallAction=0,deferredButton=0;
+    Call queuedParty;
+    void drain();
+    bool shortcut(const MSG& msg);
+    Call currentCall,expectedAudio;
     AudioPorts ports;
     SoundTest sound;
     bool testOpen=false;
@@ -208,6 +228,7 @@ struct App{
     void findDevices();
     bool probeAT=false;
     unsigned upFrames=0,downFrames=0;
+    UINT_PTR audioGeneration=0;
     void voiceMeter();
     bool wasIncoming=false,answered=false;
     bool hostAudio=true,micMuted=false,wantAudio=false;
@@ -222,7 +243,11 @@ struct App{
     void loadInbox();
     void voiceButtons();
     vector<opt::Aim> priorities;
-    int activeAim=-1,lossCount=0;
+    int activeAim=-1,retainedAim=-1,lossCount=0;
+    bool recordVerified=false,recordRestored=false,restoring=false;
+    void syncRecord(const opt::Record& r);
+    void pausePlan();
+    W planLabel()const;
     bool orderOpen=false,applying=false;
     opt::Config committed;
     void priorityInit();
@@ -243,6 +268,9 @@ struct App{
     vector<opt::Result> results;
     W testStatus=L"测速只走模块网卡，结束后自动恢复原配置";
     int resultPage=0,testStep=0,testCount=0;
+    int placementCount()const{
+        return opt::freshSamples(history,positions.empty()?0:positions.back().cell.tick,GetTickCount64());
+    }
     void optimizerPage(Canvas c);
     void optimizerControls();
     void optimizerInit();
@@ -282,6 +310,7 @@ struct App{
     }
     void add(int id,const W& v){items[id].push_back(v);}
     int popup(int id,const vector<W>& options,int current=-1){
+        if(modal||options.empty())return -1;
         auto menu=CreatePopupMenu();if(!menu)return -1;
         for(size_t i=0;i<options.size();i++){
             W name;
@@ -291,17 +320,21 @@ struct App{
         RECT r{};GetWindowRect(ctl.at(id),&r);
         TPMPARAMS params{sizeof params,r};
         modal=true;
-        bool right=id==RemoveSms;
-        auto choice=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|(right?TPM_RIGHTALIGN:TPM_LEFTALIGN),
+        bool right=id==RemoveSms||id==RouteHelp;
+        auto choice=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_WORKAREA|(right?TPM_RIGHTALIGN:TPM_LEFTALIGN),
                                      right?r.right:r.left,r.bottom,window,&params);
         DestroyMenu(menu);modal=false;
-        return int(choice)-1;
+        return choice>0&&size_t(choice)<=options.size()?int(choice)-1:-1;
     }
     void pick(int id){
         auto options=items[id];
         if(options.empty())return;
         int index=popup(id,options,sel(id));
-        if(index>=0&&items[id]==options){select(id,index);command(id,CBN_SELCHANGE);}
+        // Re-selecting the same profile or inbox must not discard local edits.
+        // The cell picker also lets the user pin the currently suggested row.
+        if(index>=0&&items[id]==options&&(index!=sel(id)||id==PickCell)){
+            select(id,index);command(id,CBN_SELCHANGE);
+        }
     }
     void control(int id,LPCWSTR cls,LPCWSTR name,int x,int y,int w,int h,DWORD style,DWORD ex=0){
         auto r=rc(x,y,w,h);
@@ -315,19 +348,19 @@ struct App{
     }
     void init(){
         initialized=true;
-        button(Overview,L"设备概览",14,119,157,45);
-        button(Sms,L"短信",14,173,157,45);
-        button(Network,L"网络设置",14,227,157,45);
+        const pair<int,LPCWSTR> pages[]={{Overview,L"设备概览"},{Sms,L"短信"},{Network,L"网络设置"},
+            {Air,L"频段与小区"},{Diagnostics,L"诊断与恢复"},{Voice,L"电话"},{Optimize,L"信号优化"},
+            {People,L"通讯录"},{Options,L"偏好设置"}};
+        int y=116;
+        for(auto [id,label]:pages){button(id,label,14,y,157,44);y+=51;}
         voiceButtons();testButtons();optimizerInit();peopleInit();
-        button(Air,L"频段与小区",14,281,157,45);
-        button(Diagnostics,L"诊断与恢复",14,335,157,45);
-        button(Options,L"偏好设置",14,525,157,45);
         button(Refresh,L"刷新",871,31,94);
         button(Export,L"导出快照",746,31,113);
         button(LoadRead,L"仅已读",234,159,134,33);
         button(LoadAll,L"全部短信",373,159,138,33);
         control(Messages,L"LISTBOX",L"",224,203,297,329,LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|LBS_OWNERDRAWFIXED|WS_VSCROLL|LBS_HASSTRINGS);
         SendMessageW(ctl[Messages],LB_SETITEMHEIGHT,0,px(65));
+        SetWindowSubclass(ctl[Messages],inboxKeys,1,(DWORD_PTR)this);
         control(Detail,L"EDIT",L"",578,254,356,226,ES_READONLY|ES_MULTILINE|ES_AUTOVSCROLL|WS_VSCROLL);
         SendMessageW(ctl[Detail],WM_SETFONT,(WPARAM)font(16),TRUE);
         button(Clear,L"清空显示",414,547,96,30);
@@ -354,6 +387,7 @@ struct App{
         button(SetMode,L"应用制式",478,190,115);
         button(Cid,L"请选择",238,381,234);
         control(Apn,L"EDIT",L"",498,386,253,29,ES_AUTOHSCROLL);
+        SendMessageW(ctl[Apn],EM_SETLIMITTEXT,100,0);
         button(SetApn,L"保存接入点",799,381,139);
         button(Launch,L"登录后启动",799,147,138);
         button(Auto,L"自动读取",799,230,138);
@@ -366,6 +400,8 @@ struct App{
         button(PickCell,L"选择附近小区",239,391,697);
         control(Freq,L"EDIT",L"",244,472,183,27,ES_NUMBER|ES_AUTOHSCROLL);
         control(Pci,L"EDIT",L"",464,472,126,27,ES_NUMBER|ES_AUTOHSCROLL);
+        SendMessageW(ctl[Freq],EM_SETLIMITTEXT,6,0);
+        SendMessageW(ctl[Pci],EM_SETLIMITTEXT,3,0);
         button(LockFreq,L"锁频点",621,467,93);
         button(LockCell,L"锁小区",724,467,99);
         button(Unlock,L"解锁",834,467,102);
@@ -380,22 +416,18 @@ struct App{
         autoStart=startup();
         priorityInit();page(Overview);
     }
+    void radioControls();
     void controls(){
         bool connected=!s.time.empty();
         bool lock=busy&&!quietRefresh;
         enabled(Refresh,!lock);enabled(Export,connected);
-        for(int id:{Mode,SetMode})enabled(id,id==Mode?!editingLocked&&s.mode>=0:!lock&&s.mode>=0);
-        for(int id:{Apn,Cid,SetApn})enabled(id,(id==SetApn?!lock:!editingLocked)&&!editable.empty());
+        radioControls();
         for(int id:{Send,LoadRead,LoadAll})enabled(id,!lock&&s.ready&&s.format==L"PDU");
         enabled(Phone,!editingLocked);enabled(Body,!editingLocked);
         set(Watch,listening?L"暂停监听":L"开启监听");
         set(AutoBody,autoBody?L"自动收取正文":L"只提醒");
-        enabled(Reconnect,!lock);
-        enabled(RestoreMode,!lock&&s.mode>0);
+        enabled(Reconnect,!lock&&currentCall.status<0);
         for(int id:{CopyReport,Snapshot})enabled(id,connected);
-        for(int id:{ApplyBands,ResetBands,SelectNone,SelectAll})enabled(id,!lock&&!s.mask.empty()&&!s.original.empty());
-        for(int id:{LockCell,LockFreq,Unlock})enabled(id,!lock&&s.lock.action>=0);
-        enabled(PickCell,!choices.empty());
         set(Launch,autoStart?L"已开启":L"已关闭");
         set(Auto,autoRead?L"已开启":L"已关闭");
         smsControls();voiceControls();optimizerControls();peopleControls();priorityControls();
@@ -403,7 +435,7 @@ struct App{
     void page(int id){
         if(testOpen&&id!=Voice)leaveTest();
         if(tab==id&&id!=Overview&&initialized)return;
-        tab=id;inboxQueued=false;
+        tab=id;inboxQueued=false;deferredButton=0;
         for(auto [i,h]:ctl){
             bool show=i<=Export||(tab==Sms&&((i>=LoadRead&&i<=Send)||i==Clear))||
                 (tab==Network&&i>=Mode&&i<=SetApn)||(tab==Options&&i>=Launch&&i<=ExitApp);

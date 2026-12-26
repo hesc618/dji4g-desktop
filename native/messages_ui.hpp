@@ -1,11 +1,56 @@
 #pragma once
 #include "window.hpp"
+bool App::canRetarget(const W& number){
+    W old=get(Phone);
+    if(get(Body).empty()||old.empty()||matchKey(old)==matchKey(number))return true;
+    modal=true;
+    int answer=MessageBoxW(window,(L"保留草稿正文，并把收件人改为 "+number+L"？").c_str(),L"短信草稿",MB_OKCANCEL|MB_DEFBUTTON2);
+    modal=false;
+    return answer==IDOK;
+}
+bool App::allMarked()const{
+    return !marked.empty()&&size_t(count_if(display.begin(),display.end(),[](auto& m){return !m.parts.empty();}))==marked.size();
+}
+void App::toggleMark(int index){
+    if(!batch||index<0||index>=int(display.size())||editingLocked)return;
+    auto& parts=display[index].parts;
+    if(parts.empty()){note=L"此消息缺少可核实的存储信息，请重新加载";redraw();return;}
+    auto at=find(marked.begin(),marked.end(),parts);
+    if(at==marked.end())marked.push_back(parts);else marked.erase(at);
+    smsControls();InvalidateRect(ctl[Messages],nullptr,FALSE);redraw();
+}
+// LBN_SELCHANGE is also raised by keyboard navigation. Only an explicit
+// click or Space should change the set of messages to be deleted.
+LRESULT CALLBACK App::inboxKeys(HWND h,UINT msg,WPARAM w,LPARAM l,UINT_PTR id,DWORD_PTR data){
+    auto& a=*reinterpret_cast<App*>(data);
+    if(msg==WM_NCDESTROY)RemoveWindowSubclass(h,inboxKeys,id);
+    if(a.batch){
+        if(msg==WM_KEYDOWN&&w==VK_SPACE){
+            if(!(l&(1L<<30)))a.toggleMark(int(SendMessageW(h,LB_GETCURSEL,0,0)));
+            return 0;
+        }
+        if(msg==WM_CHAR&&(w==' '||w==1))return 0;
+        if(msg==WM_KEYDOWN&&w=='A'&&(GetKeyState(VK_CONTROL)&0x8000)){
+            if(!a.allMarked()&&!a.editingLocked)a.command(MarkAll,0);return 0;
+        }
+        if(msg==WM_LBUTTONDOWN||msg==WM_LBUTTONDBLCLK){
+            auto hit=SendMessageW(h,LB_ITEMFROMPOINT,0,l);
+            int i=LOWORD(hit);RECT r{};
+            if(!HIWORD(hit)&&SendMessageW(h,LB_GETITEMRECT,i,(LPARAM)&r)!=LB_ERR&&
+               PtInRect(&r,{short(LOWORD(l)),short(HIWORD(l))})){
+                SetFocus(h);a.chooseMessage(i);a.toggleMark(i);
+            }
+            return 0;
+        }
+    }
+    return DefSubclassProc(h,msg,w,l);
+}
 void App::loadInbox(){
     if(tab!=Sms||quitting)return;
-    if(busy){inboxQueued=true;return;}
+    if(busy||modal){inboxQueued=true;return;}
     inboxQueued=false;
     if(s.ready&&s.format==L"PDU"){
-        Job j;j.kind=Task::AllSms;start(std::move(j));
+        Job j;j.kind=(showAll&&autoBody)?Task::AllSms:Task::ReadOnlySms;start(std::move(j));
     }
 }
 void App::smsControls(){
@@ -17,7 +62,7 @@ void App::smsControls(){
     visible(SaveSender,read&&!batch);visible(BookSms,on&&composing);
     visible(Reply,read&&!batch);visible(CopyText,read&&!batch);
     set(Batch,batch?L"完成":L"多选");
-    set(MarkAll,marked.size()==display.size()?L"取消全选":L"全选");
+    set(MarkAll,allMarked()?L"取消全选":L"全选");
     set(RemoveSms,batch?L"删除 ("+to_wstring(marked.size())+L")":L"删除");
     enabled(Batch,!display.empty()&&(!busy||quietRefresh));enabled(MarkAll,!busy||quietRefresh);
     enabled(Compose,!batch);
@@ -29,7 +74,7 @@ void App::smsControls(){
     set(Compose,composing?L"返回收件箱":L"＋ 写短信");
     set(OwnNumber,s.phone.size()>=8?L"本机  "+s.phone.substr(0,s.phone.size()-8)+L"••••"+s.phone.substr(s.phone.size()-4):L"本机号码");
     enabled(OwnNumber,!s.phone.empty());
-    enabled(Clear,!sms.empty());
+    enabled(Clear,!sms.empty()&&!editingLocked);
 }
 void App::chooseMessage(int index){
     selectedMessage=index;
@@ -57,7 +102,7 @@ void App::paintRow(const DRAWITEMSTRUCT& d){
     int w=MulDiv(d.rcItem.right-d.rcItem.left,96,dpi);
     c.fill(0,0,w,65,white);
     if(active)c.fill(3,2,w-7,61,RGB(224,246,241),10);
-    if(batch){bool on=checked(int(d.itemID));c.fill(7,22,19,19,on?accent:white,5,on?accent:muted);if(on)c.text(L"✓",7,21,19,20,14,white,500,DT_CENTER);}
+    if(batch&&!m.parts.empty()){bool on=checked(int(d.itemID));c.fill(7,22,19,19,on?accent:white,5,on?accent:muted);if(on)c.text(L"✓",7,21,19,20,14,white,500,DT_CENTER);}
     else if(m.unread)c.fill(8,18,7,7,accent,4);
     c.text(personLabel(m.from),batch?34:20,7,w-(batch?128:114),24,14,active?accent:ink,600);
     c.text(m.time.size()>=16?m.time.substr(5,11):L"",w-105,8,94,23,11,muted,400,DT_RIGHT);
@@ -101,7 +146,7 @@ void App::paintSms(Canvas c){
     }
 }
 void App::removeSms(){
-    if(busy||modal||selectedMessage<0||selectedMessage>=int(display.size()))return;
+    if((busy&&!quietRefresh)||modal||selectedMessage<0||selectedMessage>=int(display.size()))return;
     vector<SmsSlot> parts;
     auto selection=batch?marked:vector<vector<SmsSlot>>{display[selectedMessage].parts};
     for(auto& group:selection){
@@ -116,6 +161,11 @@ void App::removeSms(){
         marked.clear();batch=false;updateSms();note=L"仅从列表移除，重新加载可恢复";redraw();
     }
     if(choice!=1)return;
+    ensure(s.ready&&all_of(parts.begin(),parts.end(),[&](const SmsSlot& part){
+        return part.store==messageStore()&&any_of(sms.begin(),sms.end(),[&](const Message& m){
+            return !m.parts.empty()&&m.parts.front()==part;
+        });
+    }),L"收件箱已变化，请重新选择要删除的短信");
     W text=L"从"+box+L"永久删除 "+to_wstring(selection.size())+L" 条短信？\n共 "+
         to_wstring(parts.size())+L" 个存储片段，删除后无法撤销。";
     modal=true;

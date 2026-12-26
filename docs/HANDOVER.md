@@ -1,6 +1,6 @@
 # 开发接手指南
 
-从 [README](../README.md) 构建后，先运行一次 `build\native\Check.exe` 和 `build\native\AudioSimulation.exe`。这两个程序分别测试业务逻辑和模拟音频，不操作真实模块。构建脚本默认执行它们。需要调界面时，可用构建脚本中的编译和链接参数单独编译 `tests\UiFixture.cpp`。它使用合成数据和屏幕外的预览窗口，检查绘制前的状态转换。发送 WM_CLOSE 关闭预览。
+从 [README](../README.md) 构建后，构建脚本会执行 `Check.exe`、`AudioSimulation.exe` 和 `DesktopRegression.exe`，分别检查业务逻辑、模拟音频和桌面交互。它们不向真实模块发送请求。需要验证原生菜单弹出与关闭时，另运行 `build\native\DesktopRegression.exe --popup-smoke`。详细范围见[测试记录](TESTING.md)。需要调界面时，可用构建脚本中的编译和链接参数单独编译 `tests\UiFixture.cpp`。它使用合成数据和屏幕外的预览窗口，检查绘制前的状态转换。发送 WM_CLOSE 关闭预览。
 
 ## 先看这几处
 
@@ -21,13 +21,13 @@
 
 - `%LOCALAPPDATA%\DJI4G\Contacts.dat` 保存联系人与通话记录，绑定当前 Windows 账户。备份后在同一账户恢复。卸载程序不会主动清理该文件。
 - `Bands-*.txt` 保存首次读取的频段池。它可能是当时的手动配置，不能直接当作出厂设置。
-- `SpeedTest.pending` 由测速和优先级共用。存在时先在客户端恢复并核实，避免手工删除。程序按设备标识核对，换 USB 口可能影响识别。备份与测速报告仅供本机使用。
+- `SpeedTest.pending` 记录原制式、频段掩码和小区锁。新记录带有 `SURVEY` 或 `PRIORITY` 标记。前者仅允许恢复，后者在匹配时可继续监测。旧格式缺少标记，需同时核对设备、配置、频段范围和候选目标，仍需手动启用。换 USB 口可能影响识别。避免手工删除。备份和报告仅供本机使用。
 - 优先级顺序存于当前用户注册表 `Software\DJI4G\Radio`，应用偏好存于 `Software\DJI4G\Desktop`。后台监测只在显式启用后运行。
 - 若模块重启后电话无声，先确认语音助手状态，再按项目介绍重新加载。需要撤销 ADB 时，先退出客户端、切备用网络并结束通话。单独构建的 `build\native\CloseVoiceUsb.exe --close-adb-and-reboot` 仅接受已知 QDC507GLEFM21 固件及特定完整接口布局，会关闭调试接口、写入 USB 组合并重启模块。此操作会中断网络和模块语音桥。该工具未执行实机写入测试，请核对设备前提。
 
 ## 发布流程
 
-1. 更新 `app.rc`、`client.manifest` 和 `setup.wxs`。大版本升级生成新 Product Id，保留 UpgradeCode。WiX 的 ICE91 对当前用户安装属于预期提示。
+1. 更新 `app.rc`、`client.manifest`、`paint.hpp` 的版本号和 `setup.wxs`。升级生成新 Product Id，保留 UpgradeCode、组件 GUID 和安装路径。WiX 在安装新组件后移除旧版本，以保留当前账户偏好与启动快捷方式。ICE91 对当前用户安装属于预期提示。本机 2.4.1.1 需要替换先前测试安装的 2.4.1.0，两者的 MSI 版本均为 2.4.1，因此这一包启用了同版本升级并出现 ICE61。后续增加 MSI 的第三段版本号并移除 `AllowSameVersionUpgrades`，避免同版本旧包也能覆盖新包。
 2. 从干净的已跟踪文件构建，核对离线用例和安装内容。确认普通构建不会发短信、拨号、测速或写模块。实测涉及断网或写入时先告知使用者并确认备用网。
 3. 检查 Git 暂存清单、个人路径、号码、设备标识、凭据、导出报告以及打包文件。使用合成数据复现错误，禁止直接附上真实短信或通话截图。
 4. 保持仓库私有，给验证过的提交打版本标签。只附发布所需的安装包、维护工具和 SHA-256 清单。升级前退出应用，升级后验证启动、托盘、短信和语音状态。

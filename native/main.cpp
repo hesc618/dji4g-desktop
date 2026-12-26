@@ -54,25 +54,30 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case wmDone:a.finish(unique_ptr<Job>((Job*)l));return 0;
     case MM_WIM_DATA:case MM_WOM_DONE:a.testEvent(msg,w,l);return 0;
     case WM_TIMER:
-        if(w==5){a.observePlan();return 0;}
+        if(w==5){if(a.activeAim>=0)a.observeDue=true;a.drain();return 0;}
         if(w==4){a.testEvent(msg,w,l);return 0;}
         if(w==3){a.addTray();return 0;}
         if(!IsWindowVisible(h)||IsIconic(h))return 0;
+        if(w==2&&a.autoRead)a.readDue=true;
+        a.drain();
         if(w==1)a.voiceMeter();
         if(w==1&&a.tab==Overview&&a.s.link.index){
             a.rates.sample(a.s.link.index);
             auto graph=rc(432,115,526,152),totals=rc(709,548,239,32);
             InvalidateRect(h,&graph,FALSE);InvalidateRect(h,&totals,FALSE);
         }
-        if(w==1&&a.tab==Optimize&&!a.ranking&&!a.busy&&!a.modal){
+        if(w==1&&a.tab==Optimize&&!a.ranking&&!a.busy&&!a.modal&&!a.testing&&a.s.ready&&a.currentCall.status<0){
             Job j;j.kind=Task::Sample;a.start(std::move(j),true);
         }
-        if(w==2&&a.autoRead&&!a.busy)a.start(Job{},true);
         return 0;
     case wmBench:{
         unique_ptr<opt::Update> u((opt::Update*)l);a.progress(std::move(*u));return 0;}
     case wmAudioError:
-        a.bridge.reset();a.soundInfo=L"音频通路已中断，请检查声卡";if(a.initialized)a.voiceControls();a.redraw();return 0;
+        if(!a.bridge||w!=a.audioGeneration)return 0;
+        a.bridge.reset();a.micMuted=false;
+        a.soundInfo=l==1?L"上行停止，请检查麦克风并重新接入":l==2?L"下行停止，请检查模块语音桥并重新接入":L"音频通路已中断，请检查声卡";
+        if(a.initialized)a.voiceControls();
+        a.redraw();return 0;
     case wmCall:{
         unique_ptr<Call> c((Call*)l);a.callState(c?*c:Call{});return 0;}
     case wmIncoming:a.incoming(unique_ptr<Message>((Message*)l));return 0;
@@ -135,7 +140,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int){
     if(W(args)!=L"--tray")app.show();
     MSG m{};
     while(GetMessageW(&m,nullptr,0,0)>0){
-        if(!IsDialogMessageW(window,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
+        if(!app.shortcut(m)&&!IsDialogMessageW(window,&m)){TranslateMessage(&m);DispatchMessageW(&m);}
     }
     CoUninitialize();
     return 0;
