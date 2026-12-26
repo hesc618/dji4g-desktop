@@ -198,7 +198,9 @@ struct Window {
         page(Voice);dropdown(Route,1);ok(a.probeAT&&a.hostAudio,"AT mode");
         dropdown(Route,2);ok(!a.hostAudio&&!enabled(Mic)&&!enabled(Speaker),"external only");
         dropdown(Route,0);dropdown(Mic,1);dropdown(Speaker,1);
-        click(RouteHelp);ok(menu.size()==3&&!shellCalls,"voice menu cancel");
+        click(RouteHelp);ok(menu.size()==7&&checked==2&&!shellCalls,"voice menu cancel");
+        choose=3;click(RouteHelp);ok(!a.route.automatic&&!a.route.scheduledStart,"disable automatic route");
+        choose=3;click(RouteHelp);ok(a.route.automatic&&!a.route.live&&!a.route.running(),"isolated preview never launches a helper");
         click(DeviceTests);verifyLayout();ok(a.testOpen&&!visible(Hang)&&visible(TestStop),"audio subpage");
         a.items[TestIn]={L"麦克风 A",L"麦克风 B"};a.items[TestOut]={L"输出 A",L"输出 B"};
         a.items[Mic]=a.items[TestIn];a.items[Speaker]=a.items[TestOut];
@@ -393,6 +395,30 @@ struct Window {
         page(Voice);a.callState({0,L"12345",true});a.bridge=make_unique<VoiceBridge>();a.audioGeneration=42;
         SendMessageW(h,wmAudioError,41,1);ok(bool(a.bridge),"late stream failure ignored");
         SendMessageW(h,wmAudioError,42,2);ok(!a.bridge&&a.soundInfo.find(L"下行")!=W::npos,"one-direction audio failure explained");
+        // Only a synthetic wait is active. There is no child process, worker,
+        // real call, audio device or external helper in this test.
+        a.route.live=true;a.route.active=RouteOp::Renew;a.route.state=0;
+        a.bridge=make_unique<VoiceBridge>();a.bridge->path=1;a.micMuted=true;a.bridge->mute=true;
+        auto& rx=a.bridge->down;rx.frames=300;rx.maximum=1;rx.completed=292;
+        a.voiceMeter();
+        ok(a.soundDetail.find(L"接近静音")!=W::npos,"dither warning");
+        SendMessageW(h,wmAudioError,42,3);
+        ok(a.route.retried&&a.route.attaching&&!a.bridge&&a.micMuted,"one quiet recovery preserves mute");
+        a.route.active=RouteOp::None;
+        a.routeDone(RouteOp::Renew,0);
+        ok(a.pending&&a.pending->kind==Task::UseAudio&&a.pending->afterRoute&&a.acceptAudioJob(*a.pending),"revalidate call before mic after route");
+        a.callState({0,L"54321",true});
+        ok(a.pending&&!a.acceptAudioJob(*a.pending)&&!a.route.attaching,"another call cannot inherit a route completion");
+        a.busy=false;a.pending.reset();a.route.live=false;
+        a.bridge=make_unique<VoiceBridge>();a.bridge->path=1;
+        a.bridge->down.frames=350;a.bridge->down.maximum=1;a.route.retried=true;
+        SendMessageW(h,wmAudioError,42,3);
+        ok(bool(a.bridge)&&!a.route.attaching,"no repeated reconnects in a quiet call");
+        a.bridge->down.maximum=14000;a.bridge->down.signal=41;a.bridge->down.completed=340;
+        a.callState({});
+        ok(!a.bridge&&a.soundDetail.find(L"340")!=W::npos&&a.lastAudio.find(L"54321")==W::npos,"retain signal metrics without peer or recording");
+        a.callState({});
+        ok(a.soundDetail.find(L"340")!=W::npos,"idle events keep last audio diagnosis");
         a.currentCall={};
     }
     void watchCases(){
@@ -483,6 +509,13 @@ struct Window {
                 if(id==Optimize){click(Leader);click(LiveGraph);}
                 if(id==Network)click(Mode);
                 RedrawWindow(h,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_UPDATENOW);
+                // Keep the window responsive during long paint runs. The real
+                // application services its queue between user interactions too.
+                MSG msg{};
+                for(int n=0;n<32&&PeekMessageW(&msg,nullptr,0,0,PM_REMOVE);++n){
+                    if(msg.message==WM_QUIT){ok(false,"unexpected UI thread shutdown");return;}
+                    TranslateMessage(&msg);DispatchMessageW(&msg);
+                }
             }
         };
         for(int i=0;i<4;++i)cycle();

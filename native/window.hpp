@@ -3,6 +3,7 @@
 #include "contacts.hpp"
 #include "optimizer.hpp"
 #include "audio_test.hpp"
+#include "voice_route.hpp"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -14,7 +15,7 @@
 #include <deque>
 #include <cstdio>
 constexpr int width=998,height=648,side=185;
-constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,wmQuit=WM_APP+5,wmIncoming=WM_APP+6,wmWatch=WM_APP+7,wmCall=WM_APP+8,wmAudioError=WM_APP+9,wmBench=WM_APP+10;
+constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,wmQuit=WM_APP+5,wmIncoming=WM_APP+6,wmWatch=WM_APP+7,wmCall=WM_APP+8,wmAudioError=WM_APP+9,wmBench=WM_APP+10,wmRouteResult=WM_APP+11;
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
 enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,FirstBand=300};
@@ -32,6 +33,8 @@ struct Job{
     int mode=-1;
     Lock target;
     Call targetCall;
+    bool afterRoute=false;
+    UINT_PTR callId=0;
     Profile profile;
     string value;
     State state;
@@ -227,6 +230,24 @@ struct App{
     void testPage(Canvas c);
     void findDevices();
     bool probeAT=false;
+    VoiceRoute route;
+    UINT_PTR callId=0;
+    Call preparingCall,warmingCall;
+    ULONGLONG warmUntil=0;
+    void warmSound();
+    W soundDetail=L"接通后显示上下行电平和播放进度";
+    W lastAudio;
+    void scheduleRoute(UINT delay=700);
+    bool runRoute(RouteOp op);
+    void routeTimer();
+    void routeDone(RouteOp op,int result);
+    void routeMenu();
+    void setVoiceAuto(bool on);
+    void connectSound(bool prepared);
+    void retrySound(int reason);
+    void releaseSound(bool remember);
+    void resetAttachment();
+    bool acceptAudioJob(const Job& j)const;
     unsigned upFrames=0,downFrames=0;
     UINT_PTR audioGeneration=0;
     void voiceMeter();
@@ -448,6 +469,7 @@ struct App{
             if(show)InvalidateRect(h,nullptr,FALSE);
         }
         controls();redraw();if(tab==Sms)loadInbox();if(tab==People)listPeople();
+        if(tab==Voice&&GetTickCount64()-route.checked>10000)scheduleRoute(120);
     }
     void drawButton(const DRAWITEMSTRUCT& d);
     void paint(Canvas c);

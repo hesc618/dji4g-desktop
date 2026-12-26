@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="{0FD39710-955C-4248-93B6-DFD5F353175C}" Name="DJI 4G Desktop" Language="1033" Version="2.4.1" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
+  <Product Id="{66E070E7-1632-4968-8038-5116ABDCF363}" Name="DJI 4G Desktop" Language="1033" Version="2.5.1" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"/>
     <!-- Keep the common per-user component installed so an upgrade doesn't
          run the old product's preference and startup-link uninstall cleanup. -->
-    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed."/>
+    <MajorUpgrade Schedule="afterInstallExecute" DowngradeErrorMessage="A newer version is already installed."/>
     <MediaTemplate EmbedCab="yes"/>
     <Icon Id="Client.ico" SourceFile="client.ico"/>
     <Property Id="ARPPRODUCTICON" Value="Client.ico"/>

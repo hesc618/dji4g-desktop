@@ -1,6 +1,6 @@
 #pragma once
 #include "model.hpp"
-#include <mmsystem.h>
+#include "usb_audio.hpp"
 #include <atomic>
 #include <thread>
 struct Call {
@@ -55,7 +55,6 @@ struct AudioPorts{
     }
     bool usb()const{return source>=0&&sink>=0;}
 };
-inline WAVEFORMATEX pcm(){return {WAVE_FORMAT_PCM,1,8000,16000,2,16,0};}
 struct AudioPipe {
     struct Block{WAVEHDR header{};char pcm[320]{};};
     array<Block,5> input{};
@@ -64,39 +63,71 @@ struct AudioPipe {
     HWAVEOUT out=nullptr;
     Handle ready;
     size_t head=0,tail=0;
-    atomic<unsigned> peak{0},frames{0};
+    static constexpr unsigned floorPeak=4; // ignore conversion dither, e.g. ±1 = -90 dBFS
+    atomic<unsigned> peak{0},frames{0},maximum{0},signal{0},completed{0},dropped{0};
     static unsigned level(const char* buf,DWORD bytes){
         unsigned value=0;
         for(DWORD n=0;n+1<bytes;n+=2){short x;memcpy(&x,buf+n,2);value=max(value,unsigned(abs(int(x))));}
         return value;
     }
-    void open(int from,int to){
-        ready.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+    void measure(const char* buf,DWORD bytes){
+        unsigned value=level(buf,bytes),prev=peak.load();
+        while(prev<value&&!peak.compare_exchange_weak(prev,value)){}
+        if(maximum.load()<value)maximum=value; // one writer
+        if(value>floorPeak)++signal;
+        ++frames;
+    }
+    static void amplify(char* buf,DWORD bytes,unsigned gain){
+        if(gain!=2&&gain!=4)return;
+        for(DWORD i=0;i+1<bytes;i+=2){
+            short x;memcpy(&x,buf+i,2);
+            x=short(clamp(int(x)*int(gain),-32768,32767));
+            memcpy(buf+i,&x,2);
+        }
+    }
+    bool digitalSilence()const{return frames.load()>=300&&maximum.load()<=floorPeak;}
+    void openOutput(int to){
         auto f=pcm();
-        ensure(ready.h&&waveOutOpen(&out,to,&f,0,0,CALLBACK_NULL)==0,L"无法打开音频播放设备");
-        ensure(waveInOpen(&in,from,&f,(DWORD_PTR)ready.h,0,CALLBACK_EVENT)==0,L"无法打开麦克风，请检查系统权限");
+        ensure(!waveOutOpen(&out,to,&f,0,0,CALLBACK_NULL),L"无法打开音频播放设备");
         for(auto& b:output){
             auto& h=b.header;h.lpData=b.pcm;h.dwBufferLength=sizeof b.pcm;
             ensure(!waveOutPrepareHeader(out,&h,sizeof h),L"播放缓冲失败");
         }
+    }
+    void openInput(int from){
+        ready.h=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+        auto f=pcm();
+        ensure(ready.h&&!waveInOpen(&in,from,&f,(DWORD_PTR)ready.h,0,CALLBACK_EVENT),L"无法打开采集设备，请检查系统权限");
         for(auto& b:input){
             auto& h=b.header;h.lpData=b.pcm;h.dwBufferLength=sizeof b.pcm;
             ensure(!waveInPrepareHeader(in,&h,sizeof h)&&!waveInAddBuffer(in,&h,sizeof h),L"采集缓冲失败");
         }
         ensure(!waveInStart(in),L"采集启动失败");
     }
-    bool pump(bool mute){
+    bool play(const char* src,unsigned gain){
+        // Count completions from the output driver separately from received frames.
+        for(auto& x:output)if(x.header.dwUser&&(x.header.dwFlags&WHDR_DONE)){
+            x.header.dwUser=0;++completed;
+        }
+        auto& b=output[tail].header;
+        if(b.dwFlags&WHDR_INQUEUE){++dropped;return true;}
+        memcpy(b.lpData,src,b.dwBufferLength);
+        amplify(b.lpData,b.dwBufferLength,gain);
+        b.dwUser=1;
+        if(waveOutWrite(out,&b,sizeof b))return false;
+        tail=(tail+1)%output.size();
+        return true;
+    }
+    bool pump(bool mute,PcmFifo* queue=nullptr,unsigned gain=1){
         for(size_t i=0;i<input.size();i++){
             auto& a=input[head].header;if(!(a.dwFlags&WHDR_DONE))break;
-            auto& b=output[tail].header;
-            if(!(b.dwFlags&WHDR_INQUEUE)){
-                memset(b.lpData,0,b.dwBufferLength);
-                if(!mute)memcpy(b.lpData,a.lpData,min(a.dwBytesRecorded,b.dwBufferLength));
-                if(waveOutWrite(out,&b,sizeof b))return false;
-                unsigned value=level(b.lpData,b.dwBufferLength),prev=peak.load();
-                while(prev<value&&!peak.compare_exchange_weak(prev,value)){}
-                ++frames;
-                tail=(tail+1)%output.size();
+            DWORD n=min(a.dwBytesRecorded,a.dwBufferLength)&~1u;
+            if(n){
+                if(mute)memset(a.lpData,0,n);
+                memset(a.lpData+n,0,a.dwBufferLength-n);
+                measure(a.lpData,n);
+                if(queue)queue->push(a.lpData,n/2);
+                else if(!play(a.lpData,gain))return false;
             }
             a.dwBytesRecorded=0;
             if(waveInAddBuffer(in,&a,sizeof a))return false;
@@ -129,28 +160,66 @@ struct VoiceBridge{
     AudioPipe up,down;
     Handle cancel;
     atomic<bool> mute{false};
+    atomic<unsigned> gain{1};
+    atomic<int> path{0}; // 1 native 8 kHz, 2 shared Windows fallback
     thread io;
     void begin(const AudioPorts& ports,int mic,int speaker,HWND window,UINT failed,UINT_PTR generation){
         ensure(ports.usb()&&mic>=0&&speaker>=0,L"未找到双向音频设备");
         cancel.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         ensure(cancel.h!=nullptr,L"无法创建音频事件");
-        down.open(ports.source,speaker);up.open(mic,ports.sink);
-        io=thread([this,window,failed,generation]{
-            AudioProgress input{0,GetTickCount64()},output=input;
-            HANDLE events[]={cancel.h,up.ready.h,down.ready.h};
-            for(;;){
-                auto r=WaitForMultipleObjects(3,events,FALSE,4000);
-                if(r==WAIT_OBJECT_0)return;
-                if((r!=WAIT_OBJECT_0+1&&r!=WAIT_OBJECT_0+2)||!up.pump(mute)||!down.pump(false)){
-                    PostMessageW(window,failed,generation,0);return;
-                }
-                auto now=GetTickCount64();
-                bool tx=input.advancing(up.frames.load(),now),rx=output.advancing(down.frames.load(),now);
-                if(!tx||!rx){
-                    PostMessageW(window,failed,generation,tx?2:rx?1:0);return;
-                }
-            }
+        io=thread([this,source=ports.source,sink=ports.sink,mic,speaker,window,failed,generation]{
+            VoiceApartment apartment;
+            try{
+                auto usb=make_unique<UsbDuplex>();
+                if(FAILED(apartment.hr)||!usb->open(source,sink))usb.reset();
+                if(WaitForSingleObject(cancel.h,0)==WAIT_OBJECT_0)return;
+                down.openOutput(speaker);
+                if(!usb){down.openInput(source);up.openOutput(sink);}
+                up.openInput(mic);
+                path=usb?1:2;
+                auto result=process(usb.get(),window,failed,generation);
+                if(result>=0)PostMessageW(window,failed,generation,result);
+            }catch(const W&){
+                PostMessageW(window,failed,generation,!down.out?4:!up.in?5:0);
+            }catch(...){PostMessageW(window,failed,generation,0);}
         });
+    }
+    int process(UsbDuplex* usb,HWND notify,UINT notice,UINT_PTR token){
+        AudioProgress input{0,GetTickCount64()},output=input,render=input,modem=input;
+        HANDLE events[]={cancel.h,up.ready.h,usb?usb->rx.tick.h:down.ready.h,usb?usb->tx.tick.h:nullptr};
+        DWORD count=usb?4:3;
+        bool reported=false;
+        while(true){
+            auto r=WaitForMultipleObjects(count,events,FALSE,4000);
+            if(r==WAIT_OBJECT_0)return -1;
+            if(r>=WAIT_OBJECT_0+count)return 0;
+            if(!up.pump(mute,usb?&usb->uplink:nullptr))return 1;
+            if(usb){
+                if(r==WAIT_OBJECT_0+3){
+                    if(!usb->transmit(mute))return 1;
+                    up.completed=usb->writtenSamples/160;
+                }
+                if(r==WAIT_OBJECT_0+2){
+                    if(!usb->receive())return 2;
+                    while(usb->downlink.used>=PcmFifo::packet){
+                        char buffer[PcmFifo::packet*2];
+                        usb->downlink.pop(buffer,PcmFifo::packet);
+                        down.measure(buffer,sizeof buffer);
+                        if(!down.play(buffer,gain))return 4;
+                    }
+                }
+            }else if(!down.pump(false,nullptr,gain))return 2;
+            auto now=GetTickCount64();
+            if(!input.advancing(up.frames.load(),now))return 1;
+            if(!output.advancing(down.frames.load(),now))return 2;
+            if(!render.advancing(down.completed.load(),now))return 4;
+            if(!modem.advancing(up.completed.load(),now))return 6;
+            if(!reported&&down.digitalSilence()){
+                reported=true;
+                // A quiet call can be real. Let the UI decide whether to retry once.
+                PostMessageW(notify,notice,token,3);
+            }
+        }
     }
     ~VoiceBridge(){if(io.joinable()){SetEvent(cancel.h);io.join();}}
 };

@@ -2,6 +2,7 @@
 #include "actions.hpp"
 #include "radio_ui.hpp"
 #include "messages_ui.hpp"
+#include "voice_route_ui.hpp"
 #include "voice_ui.hpp"
 #include "people_ui.hpp"
 #include "priority_ui.hpp"
@@ -54,6 +55,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case wmDone:a.finish(unique_ptr<Job>((Job*)l));return 0;
     case MM_WIM_DATA:case MM_WOM_DONE:a.testEvent(msg,w,l);return 0;
     case WM_TIMER:
+        if(w==6){a.routeTimer();return 0;}
         if(w==5){if(a.activeAim>=0)a.observeDue=true;a.drain();return 0;}
         if(w==4){a.testEvent(msg,w,l);return 0;}
         if(w==3){a.addTray();return 0;}
@@ -72,12 +74,15 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         return 0;
     case wmBench:{
         unique_ptr<opt::Update> u((opt::Update*)l);a.progress(std::move(*u));return 0;}
+    case wmRouteResult:
+        if(w==a.route.sequence&&a.route.running()){
+            auto op=a.route.active;
+            a.routeDone(op,a.route.finish(l!=0));
+        }
+        return 0;
     case wmAudioError:
-        if(!a.bridge||w!=a.audioGeneration)return 0;
-        a.bridge.reset();a.micMuted=false;
-        a.soundInfo=l==1?L"上行停止，请检查麦克风并重新接入":l==2?L"下行停止，请检查模块语音桥并重新接入":L"音频通路已中断，请检查声卡";
-        if(a.initialized)a.voiceControls();
-        a.redraw();return 0;
+        if(a.bridge&&w==a.audioGeneration)a.retrySound(int(l));
+        return 0;
     case wmCall:{
         unique_ptr<Call> c((Call*)l);a.callState(c?*c:Call{});return 0;}
     case wmIncoming:a.incoming(unique_ptr<Message>((Message*)l));return 0;
@@ -85,7 +90,9 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         a.watchLabel=w==1?L"USB 事件监听中":w==2?L"容量检查 · 30 秒":w==3?L"等待重连":L"已暂停";
         a.redraw();return 0;
     case WM_DEVICECHANGE:case WM_POWERBROADCAST:
-        if((msg==WM_DEVICECHANGE&&w==7)||(msg==WM_POWERBROADCAST&&w==18))SetEvent(a.kick.h);
+        if((msg==WM_DEVICECHANGE&&w==7)||(msg==WM_POWERBROADCAST&&w==18)){
+            SetEvent(a.kick.h);a.route.retries=0;a.scheduleRoute(1600);
+        }
         break;
     case wmTray:
         if(l==NIN_BALLOONUSERCLICK){
@@ -96,7 +103,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(l==WM_RBUTTONUP)a.trayMenu();
         return 0;
     case WM_DESTROY:
-        a.sound.reset();a.bridge.reset();a.halt();
+        KillTimer(h,6);a.route.live=false;a.route.finish();a.sound.reset();a.bridge.reset();a.halt();
         {MSG m{};while(PeekMessageW(&m,h,wmBench,wmBench,PM_REMOVE))delete (opt::Update*)m.lParam;
         while(PeekMessageW(&m,h,wmCall,wmCall,PM_REMOVE))delete (Call*)m.lParam;
         while(PeekMessageW(&m,h,wmIncoming,wmIncoming,PM_REMOVE))delete (Message*)m.lParam;

@@ -25,6 +25,7 @@
 !/tests/DesktopRegression.cpp
 !/tests/SmsSimulation.hpp
 !/tests/UiFixture.cpp
+!/tests/VoiceRoute.Tests.ps1
 !/tools/
 /tools/*
 !/tools/VoiceRoute.ps1

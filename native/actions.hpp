@@ -32,9 +32,11 @@ void App::finish(unique_ptr<Job> j){
         if(!j->error.empty())note=j->error;
         drain();return;
     }
-    if(!quitting&&j->kind==Task::UseAudio&&j->error.empty()&&currentCall.status==0&&sameParty(j->targetCall,currentCall))beginSound();
-    if(j->kind==Task::UseAudio&&!j->error.empty())soundInfo=L"通话状态未确认，请重新接入";
-    if((j->kind==Task::DialCall||j->kind==Task::AnswerCall)&&!j->error.empty()){audioDeadline=0;wantAudio=false;}
+    if(!quitting&&j->kind==Task::UseAudio&&acceptAudioJob(*j)){
+        if(j->error.empty())connectSound(j->afterRoute);
+        else{resetAttachment();soundInfo=L"通话状态未确认，请重新接入";}
+    }
+    if((j->kind==Task::DialCall||j->kind==Task::AnswerCall)&&!j->error.empty()){audioDeadline=0;wantAudio=false;warmUntil=0;}
     if(quitting){DestroyWindow(window);return;}
     if(j->gotState){
         if(s.mode!=j->state.mode||j->kind==Task::Radio)select(Mode,j->state.mode);
@@ -107,6 +109,14 @@ void App::drain(){
         if(currentCall.status>=0&&sameParty(queuedParty,currentCall)&&
            (id==Hang||currentCall.status==queuedParty.status))voiceAction(id,0);
         if(busy)return;
+    }
+    if(route.recheck){
+        route.recheck=false;
+        if(route.attaching&&hostAudio&&!bridge&&currentCall.status==0&&sameParty(preparingCall,currentCall)){
+            Job j;j.kind=Task::UseAudio;j.targetCall=preparingCall;j.callId=callId;j.afterRoute=true;
+            start(std::move(j));return;
+        }
+        resetAttachment();
     }
     if(wantAudio){
         wantAudio=false;
@@ -191,21 +201,7 @@ void App::command(int id,int code){
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
-        case RouteHelp:{
-            if((busy&&!quietRefresh)||currentCall.status>=0||testing)return;
-            int choice=popup(RouteHelp,{L"查看模块语音状态",L"从本地 APK 启动语音桥…",L"停止本工具的语音桥"});
-            if(choice<0)return;
-            if(currentCall.status>=0||testing)return;
-            if(choice==1&&!confirm(L"将核对已授权的 QDC507，在模块内存中加载所选 APK 的第三方驱动，可能短暂断网。请只使用可信文件。"))return;
-            W path=exePath();path.resize(path.find_last_of(L"\\")+1);
-            W script=path+L"VoiceRoute.ps1";
-            ensure(GetFileAttributesW(script.c_str())!=INVALID_FILE_ATTRIBUTES,L"缺少 VoiceRoute.ps1，请使用完整安装包");
-            wchar_t sys[MAX_PATH]{};
-            GetSystemDirectoryW(sys,MAX_PATH);
-            W shell=W(sys)+L"\\WindowsPowerShell\\v1.0\\powershell.exe";
-            W params=L"-NoProfile -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File \""+script+L"\" -Interactive -Action "+(choice==0?L"Status":choice==1?L"Start":L"Stop");
-            ensure((INT_PTR)ShellExecuteW(window,L"open",shell.c_str(),params.c_str(),nullptr,SW_HIDE)>32,L"无法启动语音助手");
-            note=L"已启动语音助手，请等待状态窗口";redraw();break;}
+        case RouteHelp:routeMenu();break;
         case ExitApp:quit();break;
         case Refresh:start();break;
         case Launch:

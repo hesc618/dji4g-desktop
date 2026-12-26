@@ -1,6 +1,6 @@
 # 开发接手指南
 
-从 [README](../README.md) 构建后，构建脚本会执行 `Check.exe`、`AudioSimulation.exe` 和 `DesktopRegression.exe`，分别检查业务逻辑、模拟音频和桌面交互。它们不向真实模块发送请求。需要验证原生菜单弹出与关闭时，另运行 `build\native\DesktopRegression.exe --popup-smoke`。详细范围见[测试记录](TESTING.md)。需要调界面时，可用构建脚本中的编译和链接参数单独编译 `tests\UiFixture.cpp`。它使用合成数据和屏幕外的预览窗口，检查绘制前的状态转换。发送 WM_CLOSE 关闭预览。
+从 [README](../README.md) 构建后，构建脚本会执行 `VoiceRoute.Tests.ps1`、`Check.exe`、`AudioSimulation.exe` 和 `DesktopRegression.exe`，分别检查语音助手、业务逻辑、模拟音频和桌面交互。它们不向真实模块发送请求。需要验证原生菜单弹出与关闭时，另运行 `build\native\DesktopRegression.exe --popup-smoke`。详细范围见[测试记录](TESTING.md)。需要调界面时，可用构建脚本中的编译和链接参数单独编译 `tests\UiFixture.cpp`。它使用合成数据和屏幕外的预览窗口，检查绘制前的状态转换。发送 WM_CLOSE 关闭预览。
 
 ## 先看这几处
 
@@ -11,11 +11,22 @@
 | `device.hpp`、`model.hpp`、`radio.hpp` | WinUSB 访问、设备状态、掩码和小区锁指令 |
 | `sms.hpp`、`sms_store.hpp`、`messages_ui.hpp` | PDU、长短信、存储区切换与多选删除 |
 | `contacts.hpp`、`people_ui.hpp` | 通讯录、通话记录、DPAPI 和本地文件替换 |
-| `voice.hpp`、`voice_ui.hpp`、`audio_*.hpp` | 呼叫、WinMM 双向流、峰值和录放测试 |
-| `tools/VoiceRoute.ps1` | 用户主动启动的模块语音助手，独立于常驻进程 |
+| `voice.hpp`、`usb_audio.hpp`、`voice_ui.hpp` | 呼叫、WASAPI 独占流、WinMM 设备及共享回退、峰值和播放计数 |
+| `voice_route.hpp`、`voice_route_ui.hpp` | 进程等待、事件合并、通话关联、超时和一次性恢复 |
+| `tools/VoiceRoute.ps1` | 按需执行的语音助手，负责本地组件、已授权 ADB 和临时会话 |
+| `audio_test.hpp`、`audio_ui.hpp` | 手动设备检测和五秒录放测试 |
 | `optimizer.hpp`、`benchmark.hpp`、`priority_ui.hpp` | 驻留判断、配置恢复、测速与优先级策略 |
 
 主线程拥有界面与联系人数据，后台线程串行访问管理口。通过 Job 和窗口消息传递结果。开发新命令时，避免从 UI 线程再开一条 AT 连接。注意枚举区间对应分发逻辑，新增控件需同时核对创建时机、可见性和事件分派。无窗口的托盘模式下控件尚未创建。升级时先确认没有通话、测试、未保存的草稿或优先级恢复任务。
+
+## 语音排查顺序
+
+- 在电话页的语音桥菜单看诊断。助手的 `Status` 只读状态。`Probe` 不写入模块，可能更新本机缓存。`Start` 会复用已有正常通道，`Renew` 会重建本工具的临时会话。二者和 `Stop` 实机测试前均需告知使用者可能短暂断网。
+- 助手通过 `-Client` 返回状态码。0 表示已就绪，10 表示可启动，11 表示连接不可用，12 表示组件问题，13 表示占用或非本工具管理，14 表示启停异常，15 表示操作中，16 至 18 分别表示已缓存、已停止和取消，19 表示找不到 ADB，20 表示外部路由就绪。21 和 22 是客户端的超时和启动错误。
+- 应用启动、热插拔和唤醒会触发一次检测。通过 Windows 进程等待回调通知主线程。辅助进程退出后注销等待，关闭进程句柄。常驻时不轮询 ADB。
+- 拨号和接听会并行准备语音桥。仅当设备报告语音通话已接通，通话代次和对端仍匹配时才打开电脑音频。自动重建后复查通话，保持原麦克风静音状态。挂断和对端变化会丢弃旧任务。
+- 模块端首选独占 8 kHz、16 位单声道，先开采集再开播放。电脑端用 WinMM。独占打开失败回退共享模式。模块发送时钟独立于电脑麦克风，短缺时补零，队列最多 120 毫秒。驱动返回缓冲区只证明 Windows 播放流程有进展。
+- 本机语音组件缓存在 `%LOCALAPPDATA%\DJI4G\VoiceRuntime\v1`，每次使用前校验。自动启动和下行倍数保存在桌面偏好项 `AutoBridge`、`VoiceGain`。用户不再需要缓存时先关闭自动启动，退出客户端，再移除该缓存目录。不要将 APK、缓存或模块日志加入仓库。
 
 ## 本地数据与恢复
 
@@ -27,7 +38,7 @@
 
 ## 发布流程
 
-1. 更新 `app.rc`、`client.manifest`、`paint.hpp` 的版本号和 `setup.wxs`。升级生成新 Product Id，保留 UpgradeCode、组件 GUID 和安装路径。WiX 在安装新组件后移除旧版本，以保留当前账户偏好与启动快捷方式。ICE91 对当前用户安装属于预期提示。本机 2.4.1.1 需要替换先前测试安装的 2.4.1.0，两者的 MSI 版本均为 2.4.1，因此这一包启用了同版本升级并出现 ICE61。后续增加 MSI 的第三段版本号并移除 `AllowSameVersionUpgrades`，避免同版本旧包也能覆盖新包。
+1. 更新 `app.rc`、`client.manifest`、`paint.hpp` 的版本号和 `setup.wxs`。升级生成新 Product Id，保留 UpgradeCode、组件 GUID 和安装路径。WiX 在安装新组件后移除旧版本，以保留当前账户偏好与启动快捷方式。ICE91 对当前用户安装属于预期提示。从 2.5.0 开始，每次升级递增 MSI 的前三段版本号之一，已移除同版本覆盖选项。
 2. 从干净的已跟踪文件构建，核对离线用例和安装内容。确认普通构建不会发短信、拨号、测速或写模块。实测涉及断网或写入时先告知使用者并确认备用网。
 3. 检查 Git 暂存清单、个人路径、号码、设备标识、凭据、导出报告以及打包文件。使用合成数据复现错误，禁止直接附上真实短信或通话截图。
 4. 保持仓库私有，给验证过的提交打版本标签。只附发布所需的安装包、维护工具和 SHA-256 清单。升级前退出应用，升级后验证启动、托盘、短信和语音状态。

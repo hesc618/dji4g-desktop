@@ -1,5 +1,6 @@
 // Drive WinMM's callback state machine with local buffers only. No real endpoints.
-#include "../native/voice.hpp"
+#include "../native/model.hpp"
+#include "../native/usb_audio.hpp"
 #include <cstdio>
 namespace sim{
     int captures=0,playbacks=0,headers=0,writes=0;
@@ -42,6 +43,31 @@ namespace sim{
 #include "../native/audio_test.hpp"
 int main(){
     try{
+        // Simulate the call path independently of the device-test page.
+        for(int t=0;t<100;++t){
+            AudioPipe pipe;pipe.openOutput(0);pipe.openInput(0);
+            auto deliver=[&](bool mute,PcmFifo* queue){
+                auto& h=pipe.input[pipe.head].header;
+                const short sample=-2048;
+                memcpy(h.lpData,&sample,2);h.dwBytesRecorded=320;
+                h.dwFlags=WHDR_PREPARED|WHDR_DONE;
+                ensure(pipe.pump(mute,queue,2),L"transfer");
+            };
+            deliver(false,nullptr);
+            auto& out=pipe.output[0].header;
+            ensure(pipe.frames==1&&pipe.signal==1&&pipe.completed==0&&
+                AudioPipe::level(out.lpData,320)==4096,L"gain only at render");
+            out.dwFlags=WHDR_PREPARED|WHDR_DONE;
+            deliver(true,nullptr);
+            ensure(pipe.frames==2&&pipe.signal==1&&pipe.completed==1&&
+                !AudioPipe::level(pipe.output[1].header.lpData,320),L"mute and completion accounting");
+            PcmFifo q;
+            deliver(false,&q);deliver(true,&q);
+            short samples[320]{};
+            ensure(q.pop(samples,320)==320&&samples[0]==-2048&&!samples[160],L"USB microphone queue");
+        }
+        ensure(!sim::captures&&!sim::playbacks&&!sim::headers,L"call stream cleanup");
+        puts("100 synthetic call connections, mute, gain, playback and cleanup passed.");
         SoundTest a;
         for(int t=0;t<100;++t){
             a.capture(nullptr,0,true);

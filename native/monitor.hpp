@@ -121,7 +121,12 @@ void App::launch(){
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"Listen",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)listening=on!=0;
     on=1;n=sizeof on;
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"AutoBody",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)autoBody=on!=0;
+    n=sizeof on;
+    if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"AutoBridge",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)route.automatic=on!=0;
+    n=sizeof on;
+    if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"VoiceGain",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS&&(on==2||on==4))route.level=on;
     worker=thread([this]{dispatch();});
+    route.live=true;scheduleRoute(850);
 }
 void App::dispatch(){
     unique_ptr<At> at;

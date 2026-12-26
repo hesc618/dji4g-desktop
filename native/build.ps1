@@ -11,6 +11,8 @@ $opts=@('-std=c++17','-Os','-static','-fno-rtti','-Wall','-Wextra','-Wno-missing
 $libs=@('-lsetupapi','-lwinusb','-lcfgmgr32','-liphlpapi','-lws2_32','-lshell32','-lole32','-luuid','-lgdi32','-lcomctl32','-lcomdlg32','-ldwmapi','-lwinmm','-lcrypt32')
 
     Copy-Item -LiteralPath ..\tools\VoiceRoute.ps1 -Destination "$dir\VoiceRoute.ps1" -Force
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ..\tests\VoiceRoute.Tests.ps1
+    if($LASTEXITCODE){throw 'voice route tests failed'}
     $wix="$DevRoot\wix314"
     & "$bin\windres.exe" app.rc -o "$dir\app.res.o"
     if($LASTEXITCODE){throw 'resource build failed'}
