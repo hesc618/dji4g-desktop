@@ -1,6 +1,7 @@
 # This workspace also contains private field research. Opt in to version control.
 /*
 !.gitignore
+!.gitattributes
 !README.md
 !LICENSE
 !CONTRIBUTING.md

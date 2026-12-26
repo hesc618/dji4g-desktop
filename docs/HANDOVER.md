@@ -6,6 +6,8 @@
 
 在 Windows x64、PowerShell 7 里进入仓库根目录。编译器和 WiX 安装在当前用户的开发工具目录。运行语音助手的兼容性测试还需要 Windows PowerShell 5.1。没有模块、SIM 卡、ADB 或 APK 也能运行这组测试。
 
+仓库会保留 LF 换行。若要逐字节复核早于此设置的版本（含 `v2.6.0`），可以用 `git clone -c core.autocrlf=false --branch v2.6.0 https://github.com/hesc618/dji4g-desktop.git` 在新目录检出。这样 Windows 版 Git 不会改写随安装包分发的语音助手和许可文件。重新构建的 MSI 还会包含不同的时间和包标识，下载文件请用该版本的校验清单核对。
+
 ```powershell
 .\native\toolchain.ps1
 .\native\build.ps1

@@ -1,0 +1,6 @@
+# Match the bytes packaged from a clean checkout on every build machine.
+* text=auto eol=lf
+*.ps1 text eol=lf
+LICENSE text eol=lf
+*.png binary
+*.ico binary
