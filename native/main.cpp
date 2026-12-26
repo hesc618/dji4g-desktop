@@ -8,6 +8,7 @@
 #include "priority_ui.hpp"
 #include "optimizer_ui.hpp"
 #include "audio_ui.hpp"
+#include "guide_ui.hpp"
 static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     auto app=(App*)GetWindowLongPtrW(h,GWLP_USERDATA);
     if(msg==WM_NCCREATE){
@@ -55,6 +56,8 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case wmDone:a.finish(unique_ptr<Job>((Job*)l));return 0;
     case MM_WIM_DATA:case MM_WOM_DONE:a.testEvent(msg,w,l);return 0;
     case WM_TIMER:
+        if(w==8){KillTimer(h,8);a.checkComputer();return 0;}
+        if(w==7){a.prepared();return 0;}
         if(w==6){a.routeTimer();return 0;}
         if(w==5){if(a.activeAim>=0)a.observeDue=true;a.drain();return 0;}
         if(w==4){a.testEvent(msg,w,l);return 0;}
@@ -63,7 +66,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(w==2&&a.autoRead)a.readDue=true;
         a.drain();
         if(w==1)a.voiceMeter();
-        if(w==1&&a.tab==Overview&&a.s.link.index){
+        if(w==1&&a.tab==Overview&&!a.guide&&a.s.link.index){
             a.rates.sample(a.s.link.index);
             auto graph=rc(432,115,526,152),totals=rc(709,548,239,32);
             InvalidateRect(h,&graph,FALSE);InvalidateRect(h,&totals,FALSE);
@@ -77,21 +80,34 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case wmRouteResult:
         if(w==a.route.sequence&&a.route.running()){
             auto op=a.route.active;
-            a.routeDone(op,a.route.finish(l!=0));
+            int result=a.route.finish(l!=0);
+            if(a.routeEpoch==a.deviceEpoch.load()||op==RouteOp::Tools||op==RouteOp::Import)
+                a.routeDone(op,result);
+            else{
+                a.route.state=-1;a.scheduleRoute(150);
+                if(a.initialized){a.controls();a.redraw();}
+            }
         }
         return 0;
     case wmAudioError:
         if(a.bridge&&w==a.audioGeneration)a.retrySound(int(l));
         return 0;
     case wmCall:{
-        unique_ptr<Call> c((Call*)l);a.callState(c?*c:Call{});return 0;}
-    case wmIncoming:a.incoming(unique_ptr<Message>((Message*)l));return 0;
+        unique_ptr<Call> c((Call*)l);
+        if(!w||w==a.deviceEpoch.load())a.callState(c?*c:Call{});
+        return 0;}
+    case wmIncoming:{
+        unique_ptr<Message> m((Message*)l);
+        if(!w||w==a.deviceEpoch.load())a.incoming(std::move(m));
+        return 0;}
     case wmWatch:
         a.watchLabel=w==1?L"USB 事件监听中":w==2?L"容量检查 · 30 秒":w==3?L"等待重连":L"已暂停";
         a.redraw();return 0;
     case WM_DEVICECHANGE:case WM_POWERBROADCAST:
         if((msg==WM_DEVICECHANGE&&w==7)||(msg==WM_POWERBROADCAST&&w==18)){
-            SetEvent(a.kick.h);a.route.retries=0;a.scheduleRoute(1600);
+            SetEvent(a.kick.h);SetTimer(h,8,900,nullptr);
+            KillTimer(h,6);a.route.scheduledStart=false;
+            a.route.retries=0;a.scheduleRoute(1600);
         }
         break;
     case wmTray:
@@ -114,6 +130,10 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     return DefWindowProcW(h,msg,w,l);
 }
 int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR args,int){
+    const W setup=L"--prepare-device ";
+    if(W(args).rfind(setup,0)==0){
+        try{return pcsetup::bind(W(args).substr(setup.size()));}catch(...){return pcsetup::Failed;}
+    }
     Handle single;
     single.h=CreateMutexW(nullptr,FALSE,L"Local\\DJI4G.Native.2");
     if(GetLastError()==ERROR_ALREADY_EXISTS){

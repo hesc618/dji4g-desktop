@@ -35,7 +35,13 @@ struct AudioPorts{
     int source=-1,sink=-1;
     static void assign(int& index,int device){index=index==-1?device:-2;}
     vector<int> mic,play;
-    vector<W> micNames,playNames;
+    vector<W> micNames,playNames,micIds,playIds;
+    W usbIn,usbOut;
+    bool same(const AudioPorts& other)const{
+        return source==other.source&&sink==other.sink&&mic==other.mic&&play==other.play&&
+            micIds==other.micIds&&playIds==other.playIds&&usbIn==other.usbIn&&usbOut==other.usbOut&&
+            micNames==other.micNames&&playNames==other.playNames;
+    }
     void find(){
         *this={};
         for(UINT i=0;i<waveInGetNumDevs();++i){
@@ -43,15 +49,26 @@ struct AudioPorts{
             if(waveInGetDevCapsW(i,&c,sizeof c))continue;
             W name=c.szPname;
             if(name.find(L"AC Interface")!=W::npos)assign(source,i);
-            else{mic.push_back(i);micNames.push_back(name);}
+            else{mic.push_back(i);micNames.push_back(name);micIds.push_back(audioEndpoint(true,i));}
         }
         for(UINT i=0;i<waveOutGetNumDevs();++i){
             WAVEOUTCAPSW c{};
             if(waveOutGetDevCapsW(i,&c,sizeof c))continue;
             W name=c.szPname;
             if(name.find(L"AC Interface")!=W::npos)assign(sink,i);
-            else{play.push_back(i);playNames.push_back(name);}
+            else{play.push_back(i);playNames.push_back(name);playIds.push_back(audioEndpoint(false,i));}
         }
+        usbIn=audioEndpoint(true,source);usbOut=audioEndpoint(false,sink);
+        // Older devices may not expose an endpoint ID. In that case, require
+        // the same name and index instead of silently choosing another port.
+        auto names=[](vector<W>& labels,vector<W>& ids,const vector<int>& indices){
+            const auto before=labels;
+            for(size_t i=0;i<labels.size();++i){
+                if(ids[i].empty())ids[i]=L"legacy:"+to_wstring(indices[i])+L":"+labels[i];
+                if(count(before.begin(),before.end(),labels[i])>1)labels[i]+=L"  ("+to_wstring(indices[i]+1)+L")";
+            }
+        };
+        names(micNames,micIds,mic);names(playNames,playIds,play);
     }
     bool usb()const{return source>=0&&sink>=0;}
 };

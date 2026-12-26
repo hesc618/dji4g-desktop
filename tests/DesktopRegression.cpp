@@ -167,8 +167,9 @@ struct Window {
             }
             visibleItems.push_back({id,box});
         }
-        for(int id:{Overview,Sms,Network,Air,Diagnostics,Voice,Optimize,People,Options,Refresh,Export})
+        for(int id:{Overview,Sms,Network,Air,Diagnostics,Voice,Optimize,People,Options})
             ok(visible(id),"missing persistent button");
+        ok(visible(Refresh)==!a.guide&&visible(Export)==!a.guide,"overview actions follow guide");
     }
     void dropdown(int id,int target){
         int before=a.sel(id),n=menus;auto opts=a.items[id];
@@ -178,7 +179,66 @@ struct Window {
         choose=target+1;click(id);
         ok(a.sel(id)==target&&a.get(id)==opts.at(target),"dropdown command selection");
     }
+    void connectionChanges(){
+        AudioPorts p;p.mic={0,1};p.play={0,1};
+        p.micNames={L"同名输入",L"同名输入"};p.playNames={L"同名输出",L"同名输出"};
+        p.micIds={L"mic1",L"mic2"};p.playIds={L"play1",L"play2"};
+        a.selectedMic=L"mic2";a.selectedSpeaker=L"play2";a.applyDevices(p);
+        ok(a.sel(Mic)==1&&a.sel(Speaker)==1,"stable endpoint selection among identical names");
+        auto removed=p;
+        removed.micIds.pop_back();removed.playIds.pop_back();
+        removed.mic.pop_back();removed.play.pop_back();removed.micNames.pop_back();removed.playNames.pop_back();
+        a.applyDevices(removed);a.applyDevices(removed);
+        ok(a.sel(Mic)<0&&a.sel(Speaker)<0&&!a.audioReady(),"do not switch to another mic or loudspeaker");
+        swap(p.micIds[0],p.micIds[1]);swap(p.playIds[0],p.playIds[1]);
+        a.applyDevices(p);
+        ok(a.sel(Mic)==0&&a.sel(Speaker)==0,"restored device with a new index");
+        page(Voice);a.callState({0,L"12345",true});a.bridge=make_unique<VoiceBridge>();
+        a.micMuted=true;a.voiceControls();click(AttachAudio);
+        ok(!a.bridge&&a.micMuted,"disconnect must retain mute");
+        a.bridge=make_unique<VoiceBridge>();a.retrySound(5);
+        ok(!a.bridge&&a.micMuted,"stream failure must retain mute");
+        a.callState({});ok(!a.micMuted,"new calls start with a clean mute state");
+        page(Overview);
+        a.start({},true);
+        a.route.state=0;a.route.scheduledStart=true;a.warmUntil=12345;
+        auto other=a.pc;other.roots=1;other.path=L"next";other.arrival=100;
+        auto before=a.deviceEpoch.load();a.adoptLayout(other);
+        ok(a.deviceEpoch.load()!=before&&!a.route.scheduledStart&&!a.warmUntil,"arrival invalidates delayed startup");
+        ok(!a.s.ready&&a.sms.empty()&&a.display.empty()&&!a.loaded,"disconnect purges cached modem data");
+        a.pending->state=fixture();a.pending->gotState=true;a.finish(std::move(a.pending));
+        ok(!a.s.ready,"ignore late read from previous device");
+        SendMessageW(h,wmIncoming,before,(LPARAM)new Message(sms("02",L"12345",L"test")));
+        SendMessageW(h,wmCall,before,(LPARAM)new Call{4,L"12345",true});
+        ok(a.sms.empty()&&a.currentCall.status<0,"ignore old notifications");
+    }
     void navigation(){
+        using DS=pcsetup::State;
+        pcsetup::Layout usb;
+        ok(usb.state()==DS::Missing,"no USB device");
+        usb.roots=1;usb.management=1;usb.composite=usb.network=usb.vendor=usb.unbound=true;usb.path=L"mock";
+        ok(usb.state()==DS::Unsupported,"do not assume a modem from VID/PID");
+        usb.audio6=true;ok(usb.state()==DS::InUse,"unknown arrival cannot authorize setup");
+        usb.arrival=1;ok(usb.state()==DS::NeedsDriver,"audio only variant supported");
+        auto swapped=usb;++swapped.arrival;
+        ok(!swapped.matches(usb)&&swapped.ticket()!=usb.ticket(),"same-port device replacement invalidates approval");
+        usb.audio6=false;usb.debug6=true;usb.audio7=true;
+        ok(usb.state()==DS::NeedsDriver,"known ADB layout");
+        usb.network=false;ok(usb.state()==DS::Unsupported,"never touch a non-RNDIS layout");
+        usb.network=true;usb.vendor=false;ok(usb.state()==DS::Unsupported,"never replace other functions");
+        usb.vendor=true;usb.roots=2;ok(usb.state()==DS::Multiple,"refuse multiple devices");
+        usb.roots=1;usb.unbound=false;ok(usb.state()==DS::InUse,"no existing driver overwrite");
+        usb.winusb=usb.adbDriver=true;ok(usb.state()==DS::Ready,"already installed");
+        a.pc=usb;page(Overview);click(Guide);verifyLayout();
+        ok(a.guide&&visible(GuideDone)&&visible(GuideTest)&&!visible(GuideTools),"inline guide");
+        a.route.state=19;a.guideControls();verifyLayout();ok(visible(GuideTools),"missing tools help");
+        click(GuideDone);ok(!a.guide&&visible(Guide)&&!visible(GuidePhone),"guide dismissal");
+        click(Guide);click(GuideTest);ok(a.tab==Voice&&a.testOpen&&!a.guide,"guided audio check");
+        click(DeviceTests);a.route.state=-1;
+        // The guided device test refreshes endpoint choices. Restore the
+        // synthetic pair even on a CI host with no local audio hardware.
+        a.items[Mic]={L"USB & Microphone",L"Headset"};a.items[Speaker]={L"扬声器",L"耳机"};
+        a.ports.mic={0,1};a.ports.play={1,2};a.select(Mic,0);a.select(Speaker,0);a.controls();
         for(int id:{Overview,Network,Air,Diagnostics,People,Options,Voice,Sms,Optimize}){
             page(id);verifyLayout();
         }
@@ -195,12 +255,14 @@ struct Window {
         page(Network);dropdown(Mode,0);click(SetMode);ok(!a.pending,"cancel mode confirmation");
         dropdown(Cid,1);ok(a.get(Apn)==L"test","profile APN");
         a.set(Apn,L"foo.net");click(SetApn);ok(!a.pending,"cancel APN confirmation");
-        page(Voice);dropdown(Route,1);ok(a.probeAT&&a.hostAudio,"AT mode");
+        page(Voice);ok(!visible(Route)&&visible(Mic)&&!visible(Mute)&&!visible(VoiceReset),"simple phone view");
+        click(RouteHelp);verifyLayout();ok(visible(Route)&&!visible(Mic)&&visible(VoiceReset),"advanced panel");
+        dropdown(Route,1);ok(a.probeAT&&a.hostAudio,"AT mode");
         dropdown(Route,2);ok(!a.hostAudio&&!enabled(Mic)&&!enabled(Speaker),"external only");
-        dropdown(Route,0);dropdown(Mic,1);dropdown(Speaker,1);
-        click(RouteHelp);ok(menu.size()==7&&checked==2&&!shellCalls,"voice menu cancel");
-        choose=3;click(RouteHelp);ok(!a.route.automatic&&!a.route.scheduledStart,"disable automatic route");
-        choose=3;click(RouteHelp);ok(a.route.automatic&&!a.route.live&&!a.route.running(),"isolated preview never launches a helper");
+        dropdown(Route,0);dropdown(VoiceGain,2);ok(a.route.level==4,"adjust receive gain");
+        dropdown(VoiceGain,0);click(VoiceAuto);ok(!a.route.automatic&&!a.route.scheduledStart,"disable automatic route");
+        click(VoiceAuto);ok(a.route.automatic&&!a.route.live&&!a.route.running(),"isolated preview never launches a helper");
+        click(RouteHelp);dropdown(Mic,1);dropdown(Speaker,1);verifyLayout();
         click(DeviceTests);verifyLayout();ok(a.testOpen&&!visible(Hang)&&visible(TestStop),"audio subpage");
         a.items[TestIn]={L"麦克风 A",L"麦克风 B"};a.items[TestOut]={L"输出 A",L"输出 B"};
         a.items[Mic]=a.items[TestIn];a.items[Speaker]=a.items[TestOut];
@@ -494,7 +556,7 @@ struct Window {
     }
     void popupSmoke(){
         ShowWindow(h,SW_SHOWNOACTIVATE);
-        runNativeMenu=true;page(Network);click(Mode);page(Sms);click(RemoveSms);page(Voice);click(RouteHelp);a.trayMenu();
+        runNativeMenu=true;page(Network);click(Mode);page(Sms);click(RemoveSms);page(Voice);click(RouteHelp);click(VoiceGain);a.trayMenu();
         runNativeMenu=false;ShowWindow(h,SW_HIDE);
         printf("Native Windows popup loops: %d/4\n",nativeMenus);
         ok(nativeMenus==4&&!a.modal&&!a.pending,"native popup dismissal");
@@ -505,6 +567,8 @@ struct Window {
             for(int id:{Overview,Sms,Network,Air,Diagnostics,Voice,Optimize,People,Options}){
                 a.page(id);
                 if(id==Sms)finishInbox();
+                if(id==Overview){click(Guide);click(GuideDone);}
+                if(id==Voice){click(RouteHelp);click(RouteHelp);}
                 if(id==Air){click(Priority);click(Priority);}
                 if(id==Optimize){click(Leader);click(LiveGraph);}
                 if(id==Network)click(Mode);
@@ -587,12 +651,15 @@ int main(int argc,char** argv){
             dpi=scale;Window window;window.navigation();
         }
         dpi=96;{Window window;window.regressions();}
+        {Window window;window.connectionChanges();}
         {Window window;window.recoveryCases();}
         {Window window;window.keyboardAndTimers();}
         {Window window;window.editCases();}
         {Window window;window.watchCases();}
-        {Window window;window.menuFlows();}
+        // Login shortcut creation starts Shell COM services asynchronously.
+        // Measure page resources before that unrelated, one-time startup.
         {Window window;window.stress();}
+        {Window window;window.menuFlows();}
         if(argc>1&&string(argv[1])=="--popup-smoke"){Window window;window.popupSmoke();}
     }catch(const W&){ok(false,"uncaught client error");}
     catch(const std::exception& e){ok(false,e.what());}

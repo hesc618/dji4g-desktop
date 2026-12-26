@@ -6,9 +6,19 @@
 
 目标为一代 QDC507、Windows x64、USB VID 2CA3、PID 4006。保留 MI_00 的 RNDIS 驱动。MI_04 应使用 WinUSB，注册设备接口 GUID `{b539fb68-6165-47ca-ac17-1e29d3f6f22c}`。程序会检查管理口、批量端点和型号。一次连接一块模块，其他型号、USB 布局和厂商串口驱动没有验证。不要把整个 USB 复合设备或网卡改绑为 WinUSB。
 
+### 第一次连接
+
+第一次启动打开使用引导。已经能读取状态的电脑不需要重装驱动。「配置这台电脑」只在以下条件同时满足时出现。
+
+- 一台 `VID_2CA3&PID_4006`、`REV_0318` 复合设备，子接口属于同一父设备，MI_00 正在使用 RNDIS。
+- MI_04 是厂商管理口，缺少驱动且 Windows 报告问题代码 28，有可识别的插入时间。MI_06 是音频接口，或 MI_06 为 ADB 且 MI_07 为音频。
+- 提示后仍是同一次连接。提升权限后的配置进程会再次检查设备，并只选择 Windows 自带的 Microsoft WinUSB 通用型号。已有驱动或接口注册不会被覆盖。
+
+管理员确认只针对这次管理口配置。操作可能令 USB 短暂重连，建议先切换备用网络。配置程序不修改 MI_00、USB 组合、频段和 APN，卸载应用也不会移除电脑的设备驱动。未知布局请先查设备管理器，避免将整个 USB 设备改成 WinUSB。参考 [Microsoft WinUSB 安装说明](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-installation)。
+
 ## 短信与通讯录
 
-后台优先处理模块的来信事件，另有低频容量检查。进入短信页会加载所选存储区。开启「只提醒」后，自动加载仅查询已读短信，手动点「全部短信」仍可查看未读。ME 是模块内部存储，SM 是 SIM 卡。长短信在可确定分段归属时合并。批量永久删除会核对来源、索引和原始 PDU，逐段执行，断开后无法撤销已完成的删除。新来信会保留原来的选中项。存储槽位被新消息复用后，原勾选失效。
+后台优先处理模块的来信事件，另有低频容量检查。没有已保存偏好的新安装默认只提醒，不自动读取正文。「诊断与恢复」中的监听开关同时影响短信和来电。进入短信页会加载所选存储区。开启「只提醒」后，自动加载仅查询已读短信，手动点「全部短信」仍可查看未读。ME 是模块内部存储，SM 是 SIM 卡。长短信在可确定分段归属时合并。批量永久删除会核对来源、索引和原始 PDU，逐段执行，断开后无法撤销已完成的删除。新来信会保留原来的选中项。存储槽位被新消息复用后，原勾选失效。
 
 通讯录支持新增、搜索、编辑、删除，以及从来信或拨号框保存。通话结束时记录可获得的号码、方向和时间，最多保留 100 条。仅记录本程序观察到的通话。联系人与最近通话保存在当前账户的 DPAPI 加密文件中。Windows 通知、剪贴板和手动导出的报告独立于该文件。
 
@@ -16,23 +26,31 @@
 
 1. 用「设备测试」检查电脑麦克风和扬声器。五秒录音只在内存中保存，离开测试页清除。
 2. 准备已授权的 ADB、Android SDK Platform Tools、模块 USB 声卡和自己持有的兼容 APK。助手匹配唯一的无序列号设备，核对 VID、PID、Linux 3.18.44 和现有权限，不改变 USB 组合。
-3. 「电话」选择「USB 直连」和电脑输入、输出设备。自动检测在客户端启动、设备变化和唤醒后进行。语音桥未运行时先显示提示，约 6 秒后开始启动，可能短暂断网。也可从菜单手动重建。语音助手按需运行，空闲后退出。
+3. 在使用引导中打开自动连接。电话页默认使用 USB 直连，选择电脑输入、输出设备即可。应用按 Windows 音频端点识别同名设备，原设备消失时请手动重选。启动、设备变化和唤醒后会检测通道。已开启自动连接且语音桥可启动时会先请求 Windows 提醒，约 6 秒后尝试启动，可能短暂断网。维护选项在「电话 → 高级设置」。语音助手按需运行，空闲后退出。
 4. 点击拨号或接听时，客户端同步准备本次临时会话。通话确认接通后才开启本机麦克风，并先启动模块采集再打开播放。对外部软件已接通的电话可手动「接入音频」。已有外部语音路由时不会终止它。可选的 AT 模式遭模块拒绝时退回 USB。
-5. 菜单「停止语音桥并关闭自动启动」只停止本工具发起的语音桥进程。临时驱动和校准服务保留至模块断电或重启。安装与卸载不会变更调试接口。关闭该接口的注意事项见[接手指南](HANDOVER.md)。
+5. 「高级设置 → 停止并关闭自动」只停止本工具发起的语音桥进程。临时驱动和校准服务保留至模块断电或重启。安装与卸载不会变更调试接口。关闭该接口的注意事项见[接手指南](HANDOVER.md)。
+
+### 兼容的 APK
+
+助手只从 `assets/voice-runtime/` 中提取 `qdc507_aprv3.ko`、`qdc507_voice.ko` 和 `mavo-pcm-bridge.armv7`。三个文件必须全部匹配 [VoiceRoute.ps1](../tools/VoiceRoute.ps1) 中的 SHA-256 清单。仅改文件名无效。校验失败时会保留已有的可用缓存。公开安装包无需 APK 也能使用网络和短信功能。
 
 ### 听不到声音时
 
 | 诊断现象 | 如何核对 |
 | --- | --- |
 | 缺少组件 | 「导入本地 APK」一次即可。普通下载目录也会自动识别 `DJI4G-TOOL*.apk` 和带数字后缀的文件 |
-| 未连接或缺少 ADB | 先检查平台工具、设备授权和 USB 声卡，再点「重新检测」 |
+| 未连接或缺少 ADB | 从「使用引导」获取 [Windows 平台工具](https://developer.android.com/tools/releases/platform-tools)，解压后选择官方 adb.exe。检查模块授权和 USB 声卡，再点「重新检测」 |
 | 下行长时间近静音 | 采集有帧但数值接近零，例如 −90 dBFS。通话初始 300 帧均接近零时自动重建最多一次。对方静音也可能产生这个现象 |
 | 下行有信号，播放计数增长 | 先在「设备测试」检查输出。若音量太小，可将下行增益调为 2 倍或 4 倍。增益过大可能失真 |
 | 上行有信号 | 表示本机已捕获输入，是否传到远端需要对方确认 |
 
 通话诊断只在内存中保留最近一次音频连接的统计，不录音。来电双向通话已在一台实机上由用户确认，运营商和固件组合仍可能影响结果。
 
-每通重建和采集优先的做法参考了 [CellBridge 的通话处理记录](https://github.com/kenneth-mid/CellBridge-for-b#readme)。语音会话检查参考 [DJiPhone Kit](https://github.com/SheldonJoO/DJiPhone-Kit/blob/main/voice_runtime.py)，模块端组件来自用户提供的 APK，相关上游为 [MaVo](https://github.com/moluncn/mavo)。Windows 原生端点按 [Microsoft 的独占事件流接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)实现。外部驱动、APK 和桥接程序不随仓库或安装包分发。
+每通重建和采集优先的做法参考了 [CellBridge 的通话处理记录](https://github.com/kenneth-mid/CellBridge-for-b#readme)。语音会话检查参考 [DJiPhone Kit](https://github.com/SheldonJoO/DJiPhone-Kit/blob/main/voice_runtime.py)，模块端组件来自用户提供的 APK，相关上游为 [MaVo](https://github.com/moluncn/mavo)。Windows 原生端点按 [Microsoft 的独占事件流接口](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)实现。外部驱动、APK、ADB 和桥接程序不随仓库或公开安装包分发。请遵循各自来源的使用条件。组件摘要用于匹配已支持的版本，并不代表已审计第三方驱动。
+
+## 许可与构建依赖
+
+项目自有源码和文档使用 [MIT 许可](../LICENSE)。构建脚本校验 [LLVM-MinGW](https://github.com/mstorsjo/llvm-mingw) 与 [WiX 3](https://github.com/wixtoolset/wix3) 的固定发行包。公开安装包附带项目许可，以及工具链附带的 LLVM 和 MinGW-w64 运行库声明。Windows 提供 WinUSB、音频和 PowerShell 接口。第三方商标归各自权利人所有。
 
 ## LTE 优先级
 

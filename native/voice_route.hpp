@@ -1,7 +1,7 @@
 #pragma once
 #include "device.hpp"
 
-enum class RouteOp { None,Probe,Start,Stop,Renew,Import };
+enum class RouteOp { None,Probe,Start,Stop,Renew,Import,Tools };
 struct VoiceRoute {
     bool live=false,automatic=true,scheduledStart=false,probeDue=false;
     bool attaching=false,recheck=false,retried=false;
@@ -14,6 +14,8 @@ struct VoiceRoute {
     UINT message=0;
     UINT_PTR sequence=0;
     bool running()const{return active!=RouteOp::None;}
+    bool picking()const{return active==RouteOp::Import||active==RouteOp::Tools;}
+    bool missingTools()const{return state==19||state==23;}
     bool available()const{return state==0||state==20;}
     bool needStart()const{return automatic&&state==10;}
     static W name(RouteOp op){
@@ -22,6 +24,7 @@ struct VoiceRoute {
         case RouteOp::Stop:return L"Stop";
         case RouteOp::Renew:return L"Renew";
         case RouteOp::Import:return L"Import";
+        case RouteOp::Tools:return L"Tools";
         default:return L"Probe";
         }
     }
@@ -33,6 +36,7 @@ struct VoiceRoute {
         case RouteOp::Stop:return L"停止中";
         case RouteOp::Renew:return L"重建中";
         case RouteOp::Import:return L"导入中";
+        case RouteOp::Tools:return L"选择中";
         default:break;
         }
         switch(state){
@@ -50,6 +54,7 @@ struct VoiceRoute {
         case 20:return L"外部就绪";
         case 21:return L"检测超时";
         case 22:return L"助手异常";
+        case 23:return L"工具无效";
         default:return L"待检测";
         }
     }
@@ -59,18 +64,19 @@ struct VoiceRoute {
         if(active==RouteOp::Start)return L"正在启用临时音频路由，可能短暂断网";
         if(running())return L"正在处理语音桥，请稍候";
         switch(state){
-        case 0:return automatic?L"已就绪 · 每通电话自动重建音频":L"已就绪 · 自动启动已关闭";
-        case 10:return L"语音桥未运行，可在菜单中启动";
+        case 0:return automatic?L"接通后自动使用所选麦克风和扬声器":L"已就绪 · 自动启动已关闭";
+        case 10:return L"可在高级设置中开启自动连接";
         case 11:return L"请检查模块的 ADB 连接和授权";
-        case 12:return L"请从语音桥菜单导入兼容的本地 APK";
+        case 12:return L"请在高级设置中导入兼容的 APK";
         case 13:return L"语音通道已被占用，未中断其他应用";
         case 14:return L"双向通道未就绪，可点重新检测";
         case 15:return L"已有语音助手运行中，稍后重新检测";
-        case 17:return L"自动启动已关闭，可在菜单中启用";
-        case 19:return L"未找到 Android 平台工具 adb.exe";
+        case 17:return L"自动连接已关闭，可在高级设置中启用";
+        case 19:return L"缺少连接工具，请打开使用引导";
         case 20:return L"复用外部语音桥，不接管其他应用";
         case 21:return L"语音助手超时，请重新检测";
         case 22:return L"语音助手启动失败，请检查完整安装";
+        case 23:return L"工具不完整或签名无效，请重新选择";
         default:return automatic?L"自动检测语音桥 · 接通后启用音频":L"自动启动已关闭 · 可手动启用";
         }
     }
@@ -92,7 +98,7 @@ struct VoiceRoute {
                            nullptr,nullptr,&si,&pi))return false;
         CloseHandle(pi.hThread);
         process=pi.hProcess;owner=h;message=msg;++sequence;
-        if(!RegisterWaitForSingleObject(&wait,process,onExit,this,op==RouteOp::Import?INFINITE:45000,WT_EXECUTEONLYONCE)){
+        if(!RegisterWaitForSingleObject(&wait,process,onExit,this,op==RouteOp::Import||op==RouteOp::Tools?INFINITE:45000,WT_EXECUTEONLYONCE)){
             CloseHandle(process);process=nullptr;wait=nullptr;return false;
         }
         active=op;return true;
@@ -106,7 +112,7 @@ struct VoiceRoute {
             CloseHandle(process);process=nullptr;
         }
         active=RouteOp::None;
-        return timeout?21:(code==0||(code>=10&&code<=20))?int(code):22;
+        return timeout?21:(code==0||(code>=10&&code<=20)||code==23)?int(code):22;
     }
     VoiceRoute()=default;
     VoiceRoute(const VoiceRoute&)=delete;

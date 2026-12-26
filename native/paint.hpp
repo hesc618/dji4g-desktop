@@ -29,10 +29,11 @@ void App::paintList(const DRAWITEMSTRUCT& d){
 void App::drawButton(const DRAWITEMSTRUCT& d){
     int id=d.CtlID;
     bool menu=id<=Options||id==Air||id==Diagnostics||id==Voice||id==Optimize||id==People,active=id==tab,disabled=d.itemState&ODS_DISABLED,down=d.itemState&ODS_SELECTED;
-    bool primary=(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
+    bool primary=id==GuideDone||(id==GuideUsb&&pc.state()==pcsetup::State::NeedsDriver)||
+        (id==VoiceAuto&&route.automatic)||(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
     int w=MulDiv(d.rcItem.right,96,dpi),h=MulDiv(d.rcItem.bottom,96,dpi);
     Canvas c{d.hDC};
-    c.box(d.rcItem,menu?nav:id<=Export?bg:white);
+    c.box(d.rcItem,menu?nav:id<=Export||id==Guide||id==GuideDone?bg:white);
     auto label=get(id);
     auto chevron=[&](COLORREF color){
         auto pen=CreatePen(PS_SOLID,max(1,px(2)),color);
@@ -95,10 +96,11 @@ void App::paint(Canvas c){
     c.fill(25,612,8,8,s.time.empty()?RGB(153,172,180):mint,4);
     c.text(s.time.empty()?L"等待模块":s.model+L"   ·   USB",43,600,134,31,13,white);
     W title=tab==People?L"联系人与通话":tab==Optimize?L"信号优化中心":tab==Overview?L"设备概览":tab==Sms?L"SIM 与短信":tab==Voice?(testOpen?L"通话设备测试":L"电话"):tab==Network?L"网络设置":tab==Air?L"频段与小区":tab==Diagnostics?L"诊断与恢复":L"偏好设置";
-    c.text(title,215,23,300,43,25,ink,700);
-    c.text(s.time.empty()?L"等待连接":s.link.route+L"    ·    "+s.time+L" 更新",216,67,516,20,12,muted);
+    c.text(guide?L"使用引导":title,215,23,300,43,25,ink,700);
+    c.text(guide?L"连接一代 4G 模块，按需启用通话。":s.time.empty()?L"等待连接":s.link.route+L"    ·    "+s.time+L" 更新",216,67,516,20,12,muted);
     if(tab==People)peoplePage(c);
     else if(tab==Optimize)optimizerPage(c);
+    else if(tab==Overview&&guide){guidePage(c);}
     else if(tab==Overview){
         c.card(215,103,752,173);
         int rsrp=_wtoi(s.signal[0].c_str());
@@ -200,8 +202,8 @@ void App::paint(Canvas c){
         c.text(L"配置备份",239,355,398,33,16,ink,600);
         c.text(L"修改制式、APN、频段或小区前自动保存，不含短信。",239,392,484,30,13,muted);
         c.card(215,479,752,117);
-        c.text(L"DJI 4G   ·   2.5.1",239,495,400,35,16,ink,600);
+        c.text(L"DJI 4G   ·   2.6.0",239,495,400,35,16,ink,600);
         c.text(L"Windows x64    /    WinUSB    /    退出后停止托盘常驻",239,533,525,26,13,muted);
     }
-    c.text(note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);
+    c.text(guide?L"可随时在「设备概览」重新打开使用引导。":note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);
 }

@@ -45,6 +45,17 @@ struct VoiceApartment {
     HRESULT hr=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     ~VoiceApartment(){if(SUCCEEDED(hr))CoUninitialize();}
 };
+inline W audioEndpoint(bool input,int index){
+    auto query=[&](UINT msg,void* p,DWORD_PTR bytes){
+        return input?waveInMessage((HWAVEIN)(UINT_PTR)index,msg,(DWORD_PTR)p,bytes)
+                    :waveOutMessage((HWAVEOUT)(UINT_PTR)index,msg,(DWORD_PTR)p,bytes);
+    };
+    DWORD bytes=0;
+    if(index<0||query(DRV_QUERYFUNCTIONINSTANCEIDSIZE,&bytes,0)||bytes<2||bytes>65536)return {};
+    vector<wchar_t> id(bytes/sizeof(wchar_t)+1);
+    if(query(DRV_QUERYFUNCTIONINSTANCEID,id.data(),bytes))return {};
+    return id.data();
+}
 struct UsbStream {
     Handle tick;
     AudioCom<IAudioClient> audio;
@@ -55,14 +66,8 @@ struct UsbStream {
     bool open(IMMDeviceEnumerator* devices,bool capture,int index){
         // Map the *selected* wave device to its endpoint. The default
         // communications endpoint can be the modem itself on Windows.
-        auto query=[&](UINT msg,void* p,DWORD_PTR bytes){
-            return capture?waveInMessage((HWAVEIN)(UINT_PTR)index,msg,(DWORD_PTR)p,bytes)
-                          :waveOutMessage((HWAVEOUT)(UINT_PTR)index,msg,(DWORD_PTR)p,bytes);
-        };
-        DWORD bytes=0;
-        if(index<0||query(DRV_QUERYFUNCTIONINSTANCEIDSIZE,&bytes,0)||bytes<2||bytes>65536)return check(E_INVALIDARG);
-        vector<wchar_t> id(bytes/sizeof(wchar_t)+1);
-        if(query(DRV_QUERYFUNCTIONINSTANCEID,id.data(),bytes))return check(E_FAIL);
+        auto id=audioEndpoint(capture,index);
+        if(id.empty())return check(E_INVALIDARG);
         AudioCom<IMMDevice> device;
         if(!check(devices->GetDevice(id.data(),&device.p)))return false;
         auto format=pcm();

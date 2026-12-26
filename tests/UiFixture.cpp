@@ -20,7 +20,16 @@ static LRESULT CALLBACK fixture(HWND h,UINT m,WPARAM w,LPARAM l){
     }
     if(m==WM_CLOSE){DestroyWindow(h);return 0;}
     if(m==WM_DESTROY){PostQuitMessage(0);return 0;}
-    if(m==WM_COMMAND&&w!=Overview&&w!=Options&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
+    if(m==WM_COMMAND&&w!=Guide&&w!=RouteHelp&&w!=Overview&&w!=Options&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
+    if(m==WM_COMMAND&&w==DeviceTests){
+        auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(!a.testOpen){
+            a.testOpen=true;a.voiceAdvanced=false;
+            for(auto [i,ctrl]:a.ctl)if(i>=CallNum&&i<Optimize)a.visible(i,false);
+            a.sound.status=L"选择输入和输出设备，开始测试";
+            a.voiceControls();a.redraw();return 0;
+        }
+    }
     return wndProc(h,m,w,l);
 }
 int main(){
@@ -38,7 +47,8 @@ int main(){
     s.mask=s.original="42000001E20B0E18DF";s.band=L"LTE BAND 3";s.lock.action=0;
     s.cells={{1300,43,L"-107",L"-12",true},{1300,35,L"-111",L"-14"},{1350,43,L"-109",L"-8"},{1400,35,L"-116",L"-9"}};
     s.carrier=L"示例运营商";s.channel=L"1300";s.tech=L"FDD LTE";s.signal={L"-95",L"-9",L"-62",L"21"};
-    s.reg=L"本地注册";s.attached=L"已附着";s.fw=L"Fixture";s.usbnet=L"3";s.lock.status=0;
+    s.reg=L"本地注册";s.attached=L"已附着";s.fw=L"QDC507 示例固件";s.usbnet=L"3";s.lock.status=0;
+    s.link.name=L"模块网卡";s.link.up=true;s.link.ip=L"192.0.2.2";s.link.gateway=L"192.0.2.1";
     s.list={{"1","IPV4V6","demo",true},{"3","IP","example"}};
     auto j=make_unique<Job>();j->gotState=true;j->state=s;a.finish(std::move(j));
     a.sms={{L"54321",L"2025-01-15 19:36",L"本月流量使用提醒\n\n您的套餐剩余流量为 12.6 GB，使用情况可在营业厅查询。",true},
@@ -77,10 +87,16 @@ int main(){
     a.results={{{0,1300,43},{3,1300,43,-107,-12},{{34.35,7.93,58}}},{{0,1300,35},{3,1300,35,-111,-14},{{17.26,3.57,69}}},{{0,1350,43},{3,1350,43,-109,-8},{{40.26,9.87,54}}},{{0,1400,35},{},{},L"未驻留或未附着"}};
     opt::rankRows(a.results);
     a.testStatus=L"模拟测速结束   ·   原配置已恢复并回读核实";
-    auto f=pcm();
-    printf("USB pair %d, 8kHz format query (0 = OK):\n",int(a.ports.usb()));
-    for(int i=0;i<int(waveInGetNumDevs());i++)printf("Input %d: %d\n",i,int(waveInOpen(nullptr,i,&f,0,0,WAVE_FORMAT_QUERY)));
-    for(int i=0;i<int(waveOutGetNumDevs());i++)printf("Output %d: %d\n",i,int(waveOutOpen(nullptr,i,&f,0,0,WAVE_FORMAT_QUERY)));
+    a.pc.roots=1;a.pc.management=1;a.pc.path=L"preview";
+    a.pc.network=a.pc.vendor=a.pc.composite=a.pc.winusb=a.pc.debug6=a.pc.audio7=a.pc.adbDriver=true;
+    a.ports={};a.ports.source=1;a.ports.sink=1;a.ports.mic={0};a.ports.play={0};
+    a.items[Mic]=a.items[TestIn]=a.ports.micNames={L"麦克风阵列  ·  内置音频"};
+    a.items[Speaker]=a.items[TestOut]=a.ports.playNames={L"扬声器  ·  内置音频"};
+    for(int id:{Mic,Speaker,TestIn,TestOut})a.select(id,0);
+    a.route.state=0;a.set(CallNum,L"");a.note=L"界面预览   ·   使用模拟数据";
+    for(int i=0;i<60;++i)a.rates.hist.emplace_back(950000*(1.6+cos(.18*i))*(1.12+.22*sin(1.8*i)),300000*(1.3+sin(.35*i)));
+    a.rates.rx=700000000;a.rates.tx=82000000;
+    puts("Synthetic preview ready");
     ShowWindow(h,SW_SHOWNOACTIVATE);UpdateWindow(h);
     fflush(stdout);
     MSG m{};

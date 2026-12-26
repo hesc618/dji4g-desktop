@@ -14,6 +14,8 @@ Assert-Voice (!(Get-VoiceState '').Ready) 'No output means not ready'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root=Join-Path ([IO.Path]::GetTempPath()) ('DJI4G-Test-'+[Guid]::NewGuid().ToString('N'))
 $cache=Join-Path $root 'runtime\v1'
+$kit=Join-Path $root 'VoiceKit'
+$toolKey='HKCU:\Software\DJI4G-Test-'+[Guid]::NewGuid().ToString('N')
 $apkFolder=Join-Path $root 'mock'
 $assets=Join-Path $apkFolder 'assets\voice-runtime'
 $null=[IO.Directory]::CreateDirectory($assets)
@@ -69,7 +71,32 @@ try{
     Assert-Voice ($failed -and (Test-VoiceFiles $cache)) 'Cache damaged by incompatible import'
     [IO.File]::Delete((Join-Path $cache $files[2]))
     Assert-Voice (!(Test-VoiceFiles $cache)) 'Incomplete cache accepted'
-    'Voice helper state, discovery, offline reuse, replacement and integrity checks passed.'
+    $null=[IO.Directory]::CreateDirectory($kit)
+    foreach($name in $files){
+        [IO.File]::WriteAllText((Join-Path $kit $name),('Offline simulation '+$name))
+    }
+    Resolve-VoiceFiles ''
+    Assert-Voice ($script:runtimePath -eq $kit) 'Offline kit not selected'
+    Assert-Voice (!(Test-VoiceFiles $cache)) 'Read-only kit changed the local cache'
+    foreach($name in @($pinnedTools.Keys)){
+        $path=Join-Path $kit $name
+        [IO.File]::WriteAllText($path,('Mock platform tool '+$name))
+        $pinnedTools[$name]=(Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+    }
+    Assert-Voice (Test-PlatformTools $kit -PinnedOnly) 'Verified offline tool set missing'
+    $previous=$env:LOCALAPPDATA
+    try{
+        $env:LOCALAPPDATA=$root
+        Assert-Voice ((Resolve-VoiceAdb) -eq (Join-Path $kit 'adb.exe')) 'Offline adb discovery failed'
+    }finally{$env:LOCALAPPDATA=$previous}
+    [IO.File]::AppendAllText((Join-Path $kit 'AdbWinApi.dll'),'tamper')
+    Assert-Voice (!(Test-PlatformTools $kit -PinnedOnly)) 'Modified platform tool accepted'
+    Assert-Voice (!(Test-PlatformTools $kit)) 'Unsigned tool accepted as an official release'
+    [IO.File]::Delete((Join-Path $kit $files[0]))
+    $failed=$false
+    try{Resolve-VoiceFiles ''}catch{$failed=$true}
+    Assert-Voice $failed 'Incomplete kit accepted'
+    'Voice helper state, discovery, offline kit, replacement, signature and integrity checks passed.'
 }finally{
     # Only this newly created GUID directory under the system temp folder belongs to the test.
     $actual=[IO.Path]::GetFullPath($root)

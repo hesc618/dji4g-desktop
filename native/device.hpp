@@ -74,6 +74,7 @@ struct DevList{
     HDEVINFO h;
     ~DevList(){if(h!=INVALID_HANDLE_VALUE)SetupDiDestroyDeviceInfoList(h);}
 };
+inline constexpr GUID managementClass={0xb539fb68,0x6165,0x47ca,{0xac,0x17,0x1e,0x29,0xd3,0xf6,0xf2,0x2c}};
 inline Link linkInfo(){
     Link info;
     DevList dev{SetupDiGetClassDevsW(nullptr,L"USB",nullptr,DIGCF_PRESENT|DIGCF_ALLCLASSES)};
@@ -180,7 +181,7 @@ class At {
     }
 public:
     At(){
-        GUID g={0xb539fb68,0x6165,0x47ca,{0xac,0x17,0x1e,0x29,0xd3,0xf6,0xf2,0x2c}};
+        auto g=managementClass;
         wchar_t path[4096]{};
         ensure(CM_Get_Device_Interface_ListW(&g,nullptr,path,4096,0)==CR_SUCCESS,L"无法枚举管理口");
         W identity=path;

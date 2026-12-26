@@ -11,15 +11,27 @@ void App::scheduleRoute(UINT delay){
     SetTimer(window,6,delay,nullptr);
 }
 bool App::runRoute(RouteOp op){
-    if(!route.live||route.running()||quitting)return false;
+    if(!route.live||route.running()||quitting||configuring())return false;
     KillTimer(window,6);route.scheduledStart=false;
+    if(op!=RouteOp::Import&&op!=RouteOp::Tools){
+        // An earlier probe or a delayed start never authorizes a different
+        // module. Do not resolve AT and ADB against different USB parents.
+        auto current=pcsetup::inspect();
+        if(!current.voice()||!current.matches(pc)){
+            route.state=11;warmUntil=0;
+            if(!current.matches(pc))SetTimer(window,8,100,nullptr);
+            if(initialized){voiceControls();guideControls();redraw();}
+            return false;
+        }
+    }
+    routeEpoch=deviceEpoch.load();
     W path=exePath();path.resize(path.find_last_of(L"\\")+1);
     if(!route.launch(window,wmRouteResult,op,path+L"VoiceRoute.ps1")){
         route.state=22;
-        if(initialized){voiceControls();redraw();}
+        if(initialized){voiceControls();guideControls();redraw();}
         return false;
     }
-    if(initialized){voiceControls();redraw();}
+    if(initialized){voiceControls();guideControls();redraw();}
     return true;
 }
 void App::routeTimer(){
@@ -35,12 +47,13 @@ void App::routeTimer(){
     }
     if(!start){
         AudioPorts now;now.find();
-        if(!now.usb()){
+        if(!now.usb()||pc.state()!=pcsetup::State::Ready||!pc.adbDriver){
             route.state=11;
-            if(initialized){if(!testOpen)findDevices();voiceControls();redraw();}
+            if(initialized){if(!testOpen)findDevices();voiceControls();guideControls();redraw();}
             return;
         }
     }
+    route.probeDue=false;
     runRoute(start?RouteOp::Start:RouteOp::Probe);
 }
 void App::routeDone(RouteOp op,int result){
@@ -72,7 +85,7 @@ void App::routeDone(RouteOp op,int result){
     }
     if(initialized){
         if(tab==Voice&&!testOpen&&currentCall.status<0&&result!=18)note=route.detail();
-        voiceControls();redraw();drain();
+        voiceControls();guideControls();redraw();drain();
     }
 }
 void App::setVoiceAuto(bool on){
@@ -83,46 +96,40 @@ void App::setVoiceAuto(bool on){
     if(!on){KillTimer(window,6);route.scheduledStart=false;}
     else{route.retries=0;scheduleRoute(100);}
     note=on?L"已开启自动检测和通话重建":L"已关闭自动启动，现有语音通道不变";
-    voiceControls();redraw();
+    voiceControls();guideControls();redraw();
 }
-void App::routeMenu(){
-    if(testing||quitting||sound.active())return;
-    bool idle=currentCall.status<0;
-    vector<W> options={L"查看音频诊断",L"下行增益 · "+to_wstring(route.level)+L" 倍",L"自动启动并按通话重建"};
-    if(idle){
-        options.push_back(L"重新检测语音桥");
-        options.push_back(L"立即启动或重建…");
-        options.push_back(L"导入本地 APK…");
-        options.push_back(L"停止语音桥并关闭自动启动");
+void App::routeAction(int id){
+    if(tab!=Voice||testOpen||quitting||sound.active())return;
+    if(id==RouteHelp){
+        voiceAdvanced=!voiceAdvanced;
+        voiceControls();redraw();return;
     }
-    int choice=popup(RouteHelp,options,route.automatic?2:-1);
-    if(choice<0||testing||quitting)return;
-    if(choice==0){
+    if(!voiceAdvanced||testing)return;
+    if(id==VoiceInspect){
         W info=route.detail()+L"\n"+soundInfo+L"\n"+soundDetail;
         if(bridge)info+=L"\n\n当前音频连接\n"+voiceReport(*bridge);
         else if(!lastAudio.empty())info+=L"\n\n"+lastAudio;
         info+=L"\n\n播放完成表示驱动已返回缓冲区。实际听感请用「设备测试」检查。";
         modal=true;MessageBoxW(window,info.c_str(),L"通话音频诊断",MB_OK|MB_ICONINFORMATION);modal=false;drain();
-    }else if(choice==1){
-        int g=popup(RouteHelp,{L"原始音量 · 1 倍",L"放大到 2 倍 · +6 dB",L"放大到 4 倍 · +12 dB"},route.level==4?2:route.level==2?1:0);
-        if(g<0)return;
+    }else if(id==VoiceGain){
+        int g=sel(VoiceGain);
+        if(g<0||g>2)return;
         DWORD v=1u<<g;
         ensure(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"VoiceGain",REG_DWORD,&v,sizeof v)==ERROR_SUCCESS,L"无法保存下行增益");
         route.level=v;if(bridge)bridge->gain=v;
         note=L"已设置通话下行增益，系统音量不变";redraw();
-    }else if(choice==2){
+    }else if(id==VoiceAuto){
         setVoiceAuto(!route.automatic);
     }else if(currentCall.status<0&&!route.running()&&(!busy||quietRefresh)){
-        if(choice==3){route.retries=0;runRoute(RouteOp::Probe);}
-        if(choice==4){
+        if(id==VoiceReset){
             modal=true;
             int use=MessageBoxW(window,L"将启用或重建本工具的临时音频通道，可能短暂断网。继续吗？",
                 L"模块语音桥",MB_OKCANCEL|MB_ICONINFORMATION);
             modal=false;
             if(use==IDOK&&currentCall.status<0&&!testing)runRoute(RouteOp::Renew);
         }
-        if(choice==5)runRoute(RouteOp::Import);
-        if(choice==6){
+        if(id==VoiceImport)runRoute(RouteOp::Import);
+        if(id==VoiceStop){
             setVoiceAuto(false);
             runRoute(RouteOp::Stop);
         }
@@ -149,7 +156,7 @@ void App::connectSound(bool prepared){
     if(bridge||!hostAudio||currentCall.status!=0)return;
     bool warm=warmUntil>GetTickCount64()&&sameParty(warmingCall,currentCall)&&!route.running()&&route.available();
     warmUntil=0;
-    if(!prepared&&!warm&&route.live&&route.automatic&&route.active!=RouteOp::Import){
+    if(!prepared&&!warm&&route.live&&route.automatic&&!route.picking()){
         route.attaching=true;preparingCall=currentCall;
         soundInfo=L"正在为本次通话重建语音桥…";
         soundDetail=L"核实通话后才打开电脑麦克风";
@@ -193,13 +200,13 @@ void App::retrySound(int reason){
         preparingCall=currentCall;route.attaching=true;route.recheck=false;
         soundInfo=L"下行持续静音或停帧，正在重建一次";
         soundDetail=L"保持原麦克风静音状态 · 不重复拨号";
-        if(route.active==RouteOp::Import||(!route.running()&&!runRoute(RouteOp::Renew))){
+        if(route.picking()||(!route.running()&&!runRoute(RouteOp::Renew))){
             route.recheck=true;drain();
         }
     }else if(reason==3){
         soundDetail=L"模块下行接近静音，可断开音频再接入";
     }else{
-        releaseSound(true);micMuted=false;resetAttachment();
+        releaseSound(true);resetAttachment();
         soundInfo=reason==1?L"上行停止，请检查麦克风并重新接入":reason==2?L"下行停止，请检查模块语音桥并重新接入":
             reason==4?L"扬声器无响应，请选择其他输出设备":reason==5?L"无法打开采集设备，请检查麦克风权限":
             reason==6?L"上行播放停止，请检查模块声卡":L"音频通路已中断，请检查声卡";

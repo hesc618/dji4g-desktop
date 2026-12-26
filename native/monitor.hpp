@@ -4,6 +4,7 @@
 #include "sms_store.hpp"
 struct VoiceSession {
     Call last;
+    UINT_PTR epoch=0;
     bool pcm=false;
     int queryFailures=0;
     ULONGLONG nextCheck=0,linger=0;
@@ -16,7 +17,7 @@ struct VoiceSession {
         catch(const Rejected&){
             nextCheck=now+1500;
             if(last.status>=0&&++queryFailures>=2){
-                PostMessageW(window,wmCall,0,0);last={};linger=now+10000;
+                PostMessageW(window,wmCall,epoch,0);last={};linger=now+10000;
             }else if(last.status<0&&now>=linger)nextCheck=now+30000;
             return;
         }
@@ -25,7 +26,7 @@ struct VoiceSession {
         if(!c.number.empty()&&c.status>=0&&c.number.size()>24)c.number.resize(24);
         if(force||last.status!=c.status||last.number!=c.number||last.inbound!=c.inbound){
             auto p=new Call(c);
-            if(!PostMessageW(window,wmCall,0,(LPARAM)p))delete p;
+            if(!PostMessageW(window,wmCall,epoch,(LPARAM)p))delete p;
         }
         last=c;
         if(c.status<0&&pcm){pcm=false;try{at.ask("AT+QPCMV=0");}catch(const Rejected&){}}
@@ -117,6 +118,11 @@ void App::launch(){
     stop.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     kick.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     if(!stop.h||!kick.h)throw W(L"无法创建监听事件");
+    // Only an explicit preference can enable temporary module audio changes
+    // or notification previews. A cache may survive an uninstall.
+    DWORD seen=0,size=sizeof seen;
+    guide=RegGetValueW(HKEY_CURRENT_USER,prefs,L"GuideSeen",RRF_RT_REG_DWORD,nullptr,&seen,&size)!=ERROR_SUCCESS||!seen;
+    route.automatic=false;autoBody=false;
     DWORD on=1,n=sizeof on;
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"Listen",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)listening=on!=0;
     on=1;n=sizeof on;
@@ -126,14 +132,17 @@ void App::launch(){
     n=sizeof on;
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"VoiceGain",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS&&(on==2||on==4))route.level=on;
     worker=thread([this]{dispatch();});
+    pc=pcsetup::inspect();
     route.live=true;scheduleRoute(850);
 }
 void App::dispatch(){
     unique_ptr<At> at;
     SmsWatch watcher;VoiceSession voice;
+    UINT_PTR epoch=deviceEpoch.load();voice.epoch=epoch;
+    W attachment;
     auto resetVoice=[&](){
-        if(voice.last.status>=0||voice.linger)PostMessageW(window,wmCall,0,0);
-        voice={};
+        if(voice.last.status>=0||voice.linger)PostMessageW(window,wmCall,voice.epoch,0);
+        voice={};voice.epoch=epoch;
     };
     HANDLE waits[]={stop.h,kick.h};
     int state=-1;
@@ -142,7 +151,7 @@ void App::dispatch(){
     };
     auto postSms=[&](unique_ptr<Message> m){
         auto raw=m.release();
-        if(!PostMessageW(window,wmIncoming,0,(LPARAM)raw))delete raw;
+        if(!PostMessageW(window,wmIncoming,epoch,(LPARAM)raw))delete raw;
     };
     while(WaitForSingleObject(stop.h,0)!=WAIT_OBJECT_0){
         unique_ptr<Job> j;
@@ -151,11 +160,15 @@ void App::dispatch(){
             ResetEvent(kick.h);
             j=std::move(pending);
         }
+        if(epoch!=deviceEpoch.load()){
+            epoch=deviceEpoch.load();at.reset();resetVoice();attachment.clear();
+        }
         if(!listening&&!j&&voice.last.status<0&&GetTickCount64()>=voice.linger){
             at.reset();status(0);
             WaitForMultipleObjects(2,waits,FALSE,INFINITE);continue;
         }
         W error;
+        bool waitForDevice=false;
         vector<unique_ptr<Message>> afterInbox;
         auto announce=[&](unique_ptr<Message> m){
             // Post the completed inbox before arrivals that supersede that snapshot.
@@ -166,6 +179,10 @@ void App::dispatch(){
         try{
             if(j&&j->kind==Task::Reconnect){at.reset();resetVoice();}
             if(!at){
+                auto attached=pcsetup::inspect();
+                waitForDevice=!attached.roots||attached.state()==pcsetup::State::NeedsDriver;
+                ensure(attached.roots==1&&attached.winusb,L"请连接一台模块并在使用引导中检查管理口");
+                attachment=attached.ticket();
                 at=make_unique<At>();
                 watcher=SmsWatch{};
                 if(listening){
@@ -176,6 +193,7 @@ void App::dispatch(){
                     }catch(const Rejected&){}
                 }
             }
+            if(j)ensure(j->deviceEpoch==epoch&&j->deviceTicket==attachment,L"连接已变化，请重新读取模块");
             auto dispatchEvents=[&](){
                 auto notifications=std::move(at->stream.events);at->stream.events.clear();
                 for(auto& key:notifications){
@@ -265,12 +283,15 @@ void App::dispatch(){
             if(!PostMessageW(window,wmDone,0,(LPARAM)raw))delete raw;
         }
         for(auto& m:afterInbox)postSms(std::move(m));
-        if(!error.empty()&&!at&&listening)WaitForMultipleObjects(2,waits,FALSE,8000);
+        if(!error.empty()&&!at&&listening)
+            WaitForMultipleObjects(2,waits,FALSE,waitForDevice?INFINITE:8000);
     }
 }
 void App::start(Job j,bool quiet){
     if(busy||quitting||modal){if(!quiet&&busy){note=L"正在访问模块，请稍后重试";redraw();}return;}
     quietRefresh=quiet;
+    j.deviceEpoch=deviceEpoch.load();j.deviceTicket=pc.ticket();
+    if(j.kind==Task::Read||j.kind==Task::Reconnect)refreshDevice=false;
     busy=true;editingLocked=!quiet&&j.kind!=Task::Read&&j.kind!=Task::Sample;
     j.state=s;
     if(j.kind==Task::ReadOnlySms||j.kind==Task::AllSms||j.kind==Task::DeleteSms){

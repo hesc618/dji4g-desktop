@@ -14,24 +14,37 @@ void App::testButtons(){
     button(TestStop,L"停止",600,531,95,37);
     button(RescanAudio,L"重新检测",806,379,134,33);
 }
-void App::findDevices(){
-    auto input=get(Mic),output=get(Speaker);
-    ports.find();
+void App::rememberDevice(int id){
+    int index=sel(id);
+    const auto& ids=id==Mic?ports.micIds:ports.playIds;
+    if(index<0||index>=int(ids.size()))return;
+    W& token=id==Mic?selectedMic:selectedSpeaker;
+    token=ids[index];
+    if(route.live&&!token.empty())
+        RegSetKeyValueW(HKEY_CURRENT_USER,prefs,id==Mic?L"MicEndpoint":L"SpeakerEndpoint",
+            REG_SZ,token.c_str(),DWORD((token.size()+1)*sizeof(wchar_t)));
+}
+void App::applyDevices(AudioPorts next){
+    ports=std::move(next);
     items[Mic]=ports.micNames;items[Speaker]=ports.playNames;
-    auto choose=[&](int id,W old){
-        auto& v=items[id];auto it=find(v.begin(),v.end(),old);
-        select(id,it==v.end()?0:int(it-v.begin()));
+    auto choose=[&](int id,W& token,const vector<W>& ids){
+        if(token.empty()&&!ids.empty())token=ids.front();
+        auto it=find(ids.begin(),ids.end(),token);
+        select(id,it==ids.end()?-1:int(it-ids.begin()));
     };
-    choose(Mic,input);choose(Speaker,output);
+    choose(Mic,selectedMic,ports.micIds);choose(Speaker,selectedSpeaker,ports.playIds);
+}
+void App::findDevices(){
+    AudioPorts found;found.find();applyDevices(std::move(found));
     items[TestIn]=ports.micNames;items[TestOut]=ports.playNames;
     if(ports.source>=0)items[TestIn].push_back(L"模块输入 · AC Interface");
     if(ports.sink>=0)items[TestOut].push_back(L"模块输出 · AC Interface");
-    choose(TestIn,input);choose(TestOut,output);
+    select(TestIn,sel(Mic));select(TestOut,sel(Speaker));
 }
 void App::testControls(){
     bool page=tab==Voice&&testOpen,active=sound.active();
     bool idle=currentCall.status<0&&!bridge&&!testing&&!active;
-    visible(DeviceTests,tab==Voice);visible(FromDial,tab==Voice&&!testOpen);visible(RouteHelp,tab==Voice&&!testOpen);
+    visible(DeviceTests,tab==Voice);visible(FromDial,tab==Voice&&!testOpen);
     set(DeviceTests,testOpen?L"返回拨号":L"设备测试");
     enabled(DeviceTests,testOpen||idle);
     for(int id=TestIn;id<=RescanAudio;++id)visible(id,page);
@@ -43,9 +56,10 @@ void App::testControls(){
 }
 void App::leaveTest(){
     KillTimer(window,4);sound.reset();testOpen=false;
+    resumeProbe();
     if(initialized){
         for(auto [i,h]:ctl)if(i>=CallNum&&i<Optimize)visible(i,tab==Voice);
-        testControls();redraw();
+        voiceControls();redraw();
     }
 }
 void App::testCommand(int id,int code){
@@ -53,7 +67,7 @@ void App::testCommand(int id,int code){
     if(id==DeviceTests){
         if(testOpen){leaveTest();return;}
         if(currentCall.status>=0||bridge||testing)return;
-        testOpen=true;findDevices();
+        testOpen=true;voiceAdvanced=false;findDevices();
         for(auto [i,h]:ctl)if(i>=CallNum&&i<Optimize)visible(i,false);
         sound.status=L"选择输入和输出设备，开始测试";
     }else if(testOpen){
@@ -63,13 +77,13 @@ void App::testCommand(int id,int code){
             else if(id==RescanAudio){findDevices();sound.status=L"已重新枚举设备";}
             else if(id==AudioSettings)ShellExecuteW(window,L"open",L"ms-settings:sound",nullptr,nullptr,SW_SHOW);
             else if((id==TestIn||id==TestOut)&&code==CBN_SELCHANGE){
-                if(id==TestIn){sound.peak=0;if(sel(id)<int(ports.mic.size()))select(Mic,sel(id));}
-                if(id==TestOut&&sel(id)<int(ports.play.size()))select(Speaker,sel(id));
+                if(id==TestIn){sound.peak=0;if(sel(id)<int(ports.mic.size())){select(Mic,sel(id));rememberDevice(Mic);}}
+                if(id==TestOut&&sel(id)<int(ports.play.size())){select(Speaker,sel(id));rememberDevice(Speaker);}
                 sound.status=L"已切换设备";
             }else if(!sound.active()){
                 ensure(currentCall.status<0&&!bridge&&!testing,L"通话或网络轮测中无法测试");
                 AudioPorts actual;actual.find();
-                ensure(actual.micNames==ports.micNames&&actual.playNames==ports.playNames&&actual.source==ports.source&&actual.sink==ports.sink,
+                ensure(actual.same(ports),
                     L"音频设备已变化，请点击重新检测");
                 if(id==MeterStart||id==ClipStart){
                     int n=sel(TestIn);
@@ -89,8 +103,8 @@ void App::testCommand(int id,int code){
         }catch(const W& e){sound.end();sound.status=e;}
         catch(...){sound.end();sound.status=L"音频测试未能启动";}
     }
-    if(!sound.active())KillTimer(window,4);
-    testControls();redraw();
+    if(!sound.active()){KillTimer(window,4);resumeProbe();}
+    voiceControls();redraw();
 }
 void App::testEvent(UINT msg,WPARAM w,LPARAM l){
     if(!testOpen||!sound.active())return;
@@ -100,7 +114,7 @@ void App::testEvent(UINT msg,WPARAM w,LPARAM l){
         if(msg==WM_TIMER)sound.tick();
     }catch(const W& e){sound.end();sound.status=e;}
     catch(...){sound.end();sound.status=L"音频设备异常";}
-    if(!sound.active()){KillTimer(window,4);testControls();redraw();}
+    if(!sound.active()){KillTimer(window,4);resumeProbe();testControls();redraw();}
     else if(msg==WM_TIMER){
         auto meter=rc(236,207,708,77),clip=rc(235,374,709,148),status=rc(236,525,353,50);
         for(auto* r:{&meter,&clip,&status})InvalidateRect(window,r,FALSE);

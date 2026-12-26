@@ -1,7 +1,7 @@
 ﻿# Requires an already authorized QDC507. No change to USB composition or persistent radio settings.
 [CmdletBinding()]
 param(
-    [ValidateSet('Status','Probe','Start','Renew','Stop','Cache','Import')][string]$Action='Status',
+    [ValidateSet('Status','Probe','Start','Renew','Stop','Cache','Import','Tools')][string]$Action='Status',
     [string]$Apk,[int]$Transport=0,[switch]$Interactive,[switch]$Client
 )
 $ErrorActionPreference='Stop'
@@ -12,25 +12,75 @@ if($PSVersionTable.PSVersion.Major -le 5 -and $MyInvocation.InvocationName -ne '
 }
 $script:code=14
 $cache=Join-Path $env:LOCALAPPDATA 'DJI4G\VoiceRuntime\v1'
+$kit=Join-Path $PSScriptRoot 'VoiceKit'
+$toolKey='HKCU:\Software\DJI4G\Desktop'
+$pinnedTools=[ordered]@{
+    'adb.exe'='BAE5CE98846B19CAA74A34900850CAA8B21D01976932B2AD83BAEB5DE5651AEE'
+    'AdbWinApi.dll'='ED20ABFB8B423029A2278D3947C1A1235774AFD1B0E0E08405591E6F1D237A49'
+    'AdbWinUsbApi.dll'='AC658211AC7991CE581F4F2EFFF86358ABDCA8EB1BC0F38D7686CBF4215F7C1F'
+}
 $manifest=[ordered]@{
     'qdc507_aprv3.ko'='3D82D3DEC4F1E323201BBA87156DF9D41438E08314097353F2607F9117211D4A'
     'qdc507_voice.ko'='ED3821682D5309969A01C764192C83FEFF9669C61EF237C69475CD1619CF296C'
     'mavo-pcm-bridge.armv7'='88D47C15E61D1428A59C821FED804C2E6490E82859A085062F21966B58D167FC'
 }
 
-function Test-VoiceFiles([string]$Folder){
-    foreach($name in $manifest.Keys){
+function Test-FileSet([string]$Folder,$Digests,[long]$Limit){
+    foreach($name in $Digests.Keys){
         $path=Join-Path $Folder $name
-        if(!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -gt 2000000){return $false}
+        if(!(Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -gt $Limit){return $false}
         $file=[IO.File]::OpenRead($path)
         try{
             $algorithm=[Security.Cryptography.SHA256]::Create()
             try{$hash=[BitConverter]::ToString($algorithm.ComputeHash($file)).Replace('-','')}
             finally{$algorithm.Dispose()}
         }finally{$file.Dispose()}
-        if($hash -ne $manifest[$name]){return $false}
+        if($hash -ne $Digests[$name]){return $false}
     }
     return $true
+}
+function Test-VoiceFiles([string]$Folder){
+    Test-FileSet $Folder $manifest 2000000
+}
+function Test-PlatformTools([string]$Folder,[switch]$PinnedOnly){
+    if(!$Folder -or $Folder -notmatch '^[A-Za-z]:\\'){return $false}
+    try{
+        if(Test-FileSet $Folder $pinnedTools 50000000){return $true}
+        if($PinnedOnly){return $false}
+        # Also accept other intact, vendor-signed official Windows releases.
+        foreach($name in $pinnedTools.Keys){
+            $s=Get-AuthenticodeSignature -LiteralPath (Join-Path $Folder $name) -ErrorAction Stop
+            if($s.Status -ne 'Valid' -or $s.SignerCertificate.GetNameInfo('SimpleName',$false) -cne 'Google LLC'){return $false}
+        }
+        return $true
+    }catch{return $false}
+}
+function Resolve-VoiceAdb {
+    $saved=$null
+    try{$saved=Get-ItemPropertyValue -LiteralPath $toolKey -Name 'PlatformToolsDir' -ErrorAction Stop}catch{}
+    $sdk=Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools'
+    foreach($folder in @($saved,$sdk)){
+        if(Test-PlatformTools $folder){return (Join-Path $folder 'adb.exe')}
+    }
+    if(Test-PlatformTools $kit -PinnedOnly){return (Join-Path $kit 'adb.exe')}
+    $cmd=Get-Command adb.exe -CommandType Application -ErrorAction SilentlyContinue
+    if($cmd -and (Test-PlatformTools (Split-Path -Parent $cmd.Source))){return $cmd.Source}
+    throw '没有找到有效的 Android SDK Platform-Tools。请从使用引导选择官方 adb.exe。'
+}
+function Select-VoiceTools {
+    Add-Type -AssemblyName System.Windows.Forms
+    $picker=New-Object Windows.Forms.OpenFileDialog
+    try{
+        $picker.Title='在已解压的 platform-tools 文件夹中选择 adb.exe'
+        $picker.Filter='Android Platform-Tools|adb.exe'
+        $picker.RestoreDirectory=$true
+        if($picker.ShowDialog() -ne 'OK'){return $false}
+        $folder=Split-Path -Parent $picker.FileName
+        if(!(Test-PlatformTools $folder)){throw '连接工具不完整或签名无法验证。'}
+        if(!(Test-Path -LiteralPath $toolKey)){$null=New-Item -Path $toolKey -Force}
+        $null=New-ItemProperty -LiteralPath $toolKey -Name 'PlatformToolsDir' -PropertyType String -Value $folder -Force
+        return $true
+    }finally{$picker.Dispose()}
 }
 function Import-VoiceFiles([string]$Path){
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -79,12 +129,14 @@ function Find-VoiceApk {
     }
 }
 function Resolve-VoiceFiles([string]$Source){
+    $script:runtimePath=$cache
     if($Source){Import-VoiceFiles $Source;return}
+    if(Test-VoiceFiles $kit){$script:runtimePath=$kit;return}
     if(Test-VoiceFiles $cache){return}
     foreach($candidate in @(Find-VoiceApk)){
         try{Import-VoiceFiles $candidate;return}catch{Write-Verbose '跳过不兼容的 APK'}
     }
-    throw '未找到校验通过的语音组件。请在电话页的语音桥菜单选择「导入本地 APK」。'
+    throw '未找到校验通过的语音组件。请在使用引导中选择「导入本地 APK」。'
 }
 function Select-VoiceApk {
     Add-Type -AssemblyName System.Windows.Forms
@@ -117,6 +169,12 @@ function Format-VoiceStatus([string]$Details){
     $summary+[Environment]::NewLine+[Environment]::NewLine+$Details.Trim()
 }
 function Invoke-VoiceRoute {
+    if($Action -eq 'Tools'){
+        $script:code=23
+        if(!(Select-VoiceTools)){$script:code=18;return '已取消'}
+        $script:code=16
+        return '连接工具已验证，无需修改系统环境变量。'
+    }
     if($Action -in 'Cache','Import'){
         $script:code=12
         if($Action -eq 'Import' -and !$Apk){
@@ -128,8 +186,7 @@ function Invoke-VoiceRoute {
         return '语音组件已校验并保存在本机，后续启动无需再选择 APK。'
     }
     $script:code=19
-    $adb=Join-Path $env:LOCALAPPDATA 'Android\Sdk\platform-tools\adb.exe'
-    if(!(Test-Path -LiteralPath $adb)){$adb=(Get-Command adb.exe -CommandType Application -ErrorAction Stop).Source}
+    $adb=Resolve-VoiceAdb
     $script:code=11
     $lines=@(& $adb devices -l)
     $ids=@(foreach($line in $lines){
@@ -159,6 +216,12 @@ function Invoke-VoiceRoute {
     if($Action -eq 'Stop'){
         if(!$state.Owned){throw '未找到由本工具启动的语音桥，未操作其他应用。'}
     }elseif($state.Ready -and (!$state.Owned -or $Action -ne 'Renew')){
+        # A bridge started by a different PC does not mean this PC can
+        # renew a call. Check its runtime before advertising readiness.
+        if($state.Owned -and $Action -eq 'Probe'){
+            $script:code=12
+            Resolve-VoiceFiles $Apk
+        }
         $script:code=if($state.Owned){0}else{20}
         return '语音通道已就绪，复用现有会话。'
     }elseif(!$state.Owned -and ($state.Play -or $state.Capture)){
@@ -182,7 +245,7 @@ function Invoke-VoiceRoute {
             $hash=$manifest[$name].ToLowerInvariant()
             $exists=Invoke-Module "if test -f $dir/$name; then sha256sum $dir/$name; fi; true"
             if(!$exists){
-                $null=& $adb -t $Transport push (Join-Path $cache $name) "$dir/$name" 2>&1
+                $null=& $adb -t $Transport push (Join-Path $script:runtimePath $name) "$dir/$name" 2>&1
                 if($LASTEXITCODE){throw "复制失败 $name"}
             }
             $null=Invoke-Module "sha256sum $dir/$name | grep -q '^$hash '"

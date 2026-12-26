@@ -5,6 +5,16 @@ void App::finish(unique_ptr<Job> j){
 
     bool silent=quietRefresh;
     busy=false;editingLocked=false;quietRefresh=false;
+    if(j->deviceEpoch&&j->deviceEpoch!=deviceEpoch.load()&&!quitting){
+        if(j->kind==Task::Speed){
+            testing=false;applying=false;restoring=false;
+            recovery=opt::pendingRestore();
+            testStatus=recovery?L"设备重新连接，原配置待核实":L"设备重新连接，请重新检查当前参数";
+        }
+        note=L"设备已变化，已忽略旧连接返回的结果";
+        controls();redraw();drain();return;
+    }
+    resumeProbe();
     if(j->kind==Task::ObservePlan&&!quitting){
         if(!j->error.empty()){
             pausePlan();retainedAim=-1;recordVerified=false;recordRestored=false;
@@ -21,6 +31,7 @@ void App::finish(unique_ptr<Job> j){
     if(j->kind==Task::ResumePlan)planFinished(*j);
     if(j->kind==Task::Speed){
         testing=false;recovery=opt::pendingRestore();
+        resumeProbe();
         testStatus=j->error.empty()?j->note:j->error;
         planFinished(*j);
         if(recovery&&activeAim<0&&(j->survey.recover||j->survey.changes))testStatus=L"配置待核实，请到「优先级」查看";
@@ -124,6 +135,9 @@ void App::drain(){
         if(busy)return;
     }
     bool front=IsWindowVisible(window)&&!IsIconic(window);
+    if(refreshDevice&&front){
+        refreshDevice=false;start({},true);return;
+    }
     if(deferredButton){
         int id=deferredButton;deferredButton=0;
         HWND button=ctl.at(id);
@@ -155,6 +169,8 @@ bool App::shortcut(const MSG& msg){
     if(msg.wParam==VK_ESCAPE&&!alt){
         if(repeated)return true;
         if(tab==Voice&&testOpen)leaveTest();
+        else if(tab==Voice&&voiceAdvanced){voiceAdvanced=false;voiceControls();redraw();}
+        else if(tab==Overview&&guide)command(GuideDone,0);
         else if(tab==Air&&orderOpen)command(Priority,0);
         else if(tab==Sms&&batch)command(Batch,0);
         else if(tab==Sms&&composing)command(Compose,0);
@@ -193,6 +209,8 @@ void App::command(int id,int code){
     };
     try{
         Job j;
+        if(id==VoiceGuide&&tab==Voice){page(Overview);guideAction(Guide);return;}
+        if(id>=Guide&&id<=GuideTools){guideAction(id);return;}
         if((id>=Directory&&id<=BookSms)||id==SaveSender){peopleAction(id,code);return;}
         if(id>=Priority&&id<=UndoPlan){priorityAction(id,code);return;}
         if(picker(id)&&code==BN_CLICKED){pick(id);return;}
@@ -201,7 +219,8 @@ void App::command(int id,int code){
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
-        case RouteHelp:routeMenu();break;
+        case RouteHelp:case VoiceGain:case VoiceAuto:case VoiceInspect:case VoiceReset:case VoiceImport:case VoiceStop:
+            routeAction(id);break;
         case ExitApp:quit();break;
         case Refresh:start();break;
         case Launch:
@@ -310,6 +329,9 @@ void App::hide(){
 void App::quit(){
     if(testing)cancelTest=true;
     if(modal)return;
+    if(route.picking()){
+        show();note=L"请先完成或取消文件选择，再退出";redraw();return;
+    }
     if(busy){quitting=true;ShowWindow(window,SW_HIDE);timers();}
     else DestroyWindow(window);
 }

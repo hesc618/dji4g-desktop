@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="{66E070E7-1632-4968-8038-5116ABDCF363}" Name="DJI 4G Desktop" Language="1033" Version="2.5.1" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
+  <Product Id="{A3D8FE6D-C665-47CB-9491-A9966C868479}" Name="DJI 4G Desktop" Language="1033" Version="2.6.0" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"/>
     <!-- Keep the common per-user component installed so an upgrade doesn't
          run the old product's preference and startup-link uninstall cleanup. -->
@@ -14,7 +14,10 @@
             <Component Id="Client" Guid="{364337A5-68AF-4D0C-BE7D-06D5C8DD14FF}" Win64="yes">
               <RegistryValue Root="HKCU" Key="Software\DJI4G\Install" Name="Location" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes"/>
               <File Id="DJI4G" Name="DJI4G.exe" Source="..\build\native\DJI4G.exe"/>
-              <File Id="VoiceRoute" Name="VoiceRoute.ps1" Source="..\tools\VoiceRoute.ps1"/>
+              <!-- These are versioned with the application, never per-user data. -->
+              <File Id="VoiceRoute" Name="VoiceRoute.ps1" Source="..\tools\VoiceRoute.ps1" CompanionFile="DJI4G"/>
+              <File Id="License" Name="LICENSE.txt" Source="..\LICENSE" CompanionFile="DJI4G"/>
+              <File Id="Notices" Name="ThirdPartyNotices.txt" Source="..\build\native\ThirdPartyNotices.txt" CompanionFile="DJI4G"/>
               <RemoveFolder Id="CleanInstallFolder" On="uninstall"/>
               <RemoveFile Id="AutoRun" Directory="StartupFolder" Name="DJI4G Desktop.lnk" On="uninstall"/>
               <RemoveRegistryKey Id="AutoRead" Root="HKCU" Key="Software\DJI4G\Desktop" Action="removeOnUninstall"/>

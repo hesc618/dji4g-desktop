@@ -42,11 +42,20 @@ if($prod.Package.Platform -ne 'x64' -or $prod.Package.InstallPrivileges -ne 'lim
     throw 'Unexpected platform, privileges or embedded actions. Review before distribution.'
 }
 $entries=@($doc.SelectNodes('//*[local-name()="File"]') | ForEach-Object {$_.GetAttribute('Name')} | Sort-Object)
-if(($entries -join '|') -cne 'DJI4G.exe|VoiceRoute.ps1'){throw 'Unexpected MSI files.'}
+if(($entries -join '|') -cne 'DJI4G.exe|LICENSE.txt|ThirdPartyNotices.txt|VoiceRoute.ps1'){throw 'Unexpected MSI files.'}
+foreach($id in 'VoiceRoute','License','Notices'){
+    $item=$doc.SelectSingleNode("//*[local-name()='File' and @Id='$id']")
+    if(!$item -or $item.GetAttribute('CompanionFile') -cne 'DJI4G'){
+        throw "Unversioned file $id must be upgraded with the client."
+    }
+}
 $files=@(Get-ChildItem -LiteralPath $payload -File -Force -Recurse)
-if($files.Count -ne 3){throw 'Unexpected embedded data.'}
+if($files.Count -ne 5){throw 'Unexpected embedded data.'}
 Assert-ReleaseMatch "$payload\File\DJI4G" $exe
 Assert-ReleaseMatch "$payload\File\VoiceRoute" "$project\tools\VoiceRoute.ps1"
+Assert-ReleaseMatch "$payload\File\License" "$project\LICENSE"
+& "$project\tools\Write-Notices.ps1" -OutputFile "$work\expected-notices.txt" -DevRoot $DevRoot
+Assert-ReleaseMatch "$payload\File\Notices" "$work\expected-notices.txt"
 Assert-ReleaseMatch "$payload\Icon\Client.ico" "$project\native\client.ico"
 Assert-ReleaseMatch $copy $msi
 $sha=(Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash

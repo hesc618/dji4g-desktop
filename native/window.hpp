@@ -4,6 +4,7 @@
 #include "optimizer.hpp"
 #include "audio_test.hpp"
 #include "voice_route.hpp"
+#include "device_setup.hpp"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -18,18 +19,21 @@ constexpr int width=998,height=648,side=185;
 constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,wmQuit=WM_APP+5,wmIncoming=WM_APP+6,wmWatch=WM_APP+7,wmCall=WM_APP+8,wmAudioError=WM_APP+9,wmBench=WM_APP+10,wmRouteResult=WM_APP+11;
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
-enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,FirstBand=300};
+enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop,
+        Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,FirstBand=300};
 inline bool picker(int id){
     switch(id){
-        case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
+        case VoiceGain:case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
         case Scope:case Repeats:case MessageStore:case TestIn:case TestOut:return true;
         default:return false;
     }
 }
-inline bool hasMenu(int id){return picker(id)||id==RouteHelp||id==RemoveSms;}
+inline bool hasMenu(int id){return picker(id)||id==RemoveSms;}
 enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,ResumePlan,ClearRecord,DialCall,AnswerCall,DropCall,Tone,CallCheck,UseAudio};
 struct Job{
     Task kind=Task::Read;
+    UINT_PTR deviceEpoch=0;
+    W deviceTicket;
     int mode=-1;
     Lock target;
     Call targetCall;
@@ -181,6 +185,22 @@ struct App{
     void peopleAction(int id,int code);
     void peoplePage(Canvas c);
     int tab=Overview;
+    bool guide=false;
+    pcsetup::Layout pc;
+    atomic<UINT_PTR> deviceEpoch{1};
+    UINT_PTR routeEpoch=0;
+    bool refreshDevice=false;
+    void adoptLayout(pcsetup::Layout next);
+    Handle setupTask;
+    bool configuring()const{return setupTask.h&&setupTask.h!=INVALID_HANDLE_VALUE;}
+    W setupInfo;
+    void guideInit();
+    void guideControls();
+    void guidePage(Canvas c);
+    void guideAction(int id);
+    void rememberGuide();
+    void checkComputer();
+    void prepared();
     bool initialized=false,editingLocked=false,busy=false,quitting=false,autoRead=true,autoStart=false,trayOK=false,modal=false;
     State s;
     Rates rates;
@@ -229,6 +249,9 @@ struct App{
     void testEvent(UINT msg,WPARAM w,LPARAM l);
     void testPage(Canvas c);
     void findDevices();
+    W selectedMic,selectedSpeaker;
+    void applyDevices(AudioPorts next);
+    void rememberDevice(int id);
     bool probeAT=false;
     VoiceRoute route;
     UINT_PTR callId=0;
@@ -238,10 +261,22 @@ struct App{
     W soundDetail=L"接通后显示上下行电平和播放进度";
     W lastAudio;
     void scheduleRoute(UINT delay=700);
+    void resumeProbe(){
+        if(route.probeDue&&!route.running()&&!testing&&!sound.active()&&hostAudio&&currentCall.status<0)
+            scheduleRoute(350);
+    }
+    bool audioReady()const{
+        return hostAudio&&ports.usb()&&route.available()&&!route.running()&&!route.scheduledStart&&selAudio();
+    }
+    bool selAudio()const{
+        return chosen.count(Mic)&&chosen.at(Mic)>=0&&chosen.count(Speaker)&&chosen.at(Speaker)>=0&&
+            !ports.mic.empty()&&!ports.play.empty();
+    }
     bool runRoute(RouteOp op);
     void routeTimer();
     void routeDone(RouteOp op,int result);
-    void routeMenu();
+    bool voiceAdvanced=false;
+    void routeAction(int id);
     void setVoiceAuto(bool on);
     void connectSound(bool prepared);
     void retrySound(int reason);
@@ -341,7 +376,7 @@ struct App{
         RECT r{};GetWindowRect(ctl.at(id),&r);
         TPMPARAMS params{sizeof params,r};
         modal=true;
-        bool right=id==RemoveSms||id==RouteHelp;
+        bool right=id==RemoveSms;
         auto choice=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_WORKAREA|(right?TPM_RIGHTALIGN:TPM_LEFTALIGN),
                                      right?r.right:r.left,r.bottom,window,&params);
         DestroyMenu(menu);modal=false;
@@ -374,7 +409,7 @@ struct App{
             {People,L"通讯录"},{Options,L"偏好设置"}};
         int y=116;
         for(auto [id,label]:pages){button(id,label,14,y,157,44);y+=51;}
-        voiceButtons();testButtons();optimizerInit();peopleInit();
+        voiceButtons();testButtons();optimizerInit();peopleInit();guideInit();
         button(Refresh,L"刷新",871,31,94);
         button(Export,L"导出快照",746,31,113);
         button(LoadRead,L"仅已读",234,159,134,33);
@@ -445,17 +480,19 @@ struct App{
         radioControls();
         for(int id:{Send,LoadRead,LoadAll})enabled(id,!lock&&s.ready&&s.format==L"PDU");
         enabled(Phone,!editingLocked);enabled(Body,!editingLocked);
-        set(Watch,listening?L"暂停监听":L"开启监听");
+        set(Watch,listening?L"暂停短信和来电":L"开启短信和来电");
         set(AutoBody,autoBody?L"自动收取正文":L"只提醒");
         enabled(Reconnect,!lock&&currentCall.status<0);
         for(int id:{CopyReport,Snapshot})enabled(id,connected);
         set(Launch,autoStart?L"已开启":L"已关闭");
         set(Auto,autoRead?L"已开启":L"已关闭");
-        smsControls();voiceControls();optimizerControls();peopleControls();priorityControls();
+        smsControls();voiceControls();optimizerControls();peopleControls();priorityControls();guideControls();
     }
     void page(int id){
         if(testOpen&&id!=Voice)leaveTest();
+        if(id!=Overview&&guide){rememberGuide();guide=false;}
         if(tab==id&&id!=Overview&&initialized)return;
+        if(id!=Voice)voiceAdvanced=false;
         tab=id;inboxQueued=false;deferredButton=0;
         for(auto [i,h]:ctl){
             bool show=i<=Export||(tab==Sms&&((i>=LoadRead&&i<=Send)||i==Clear))||
