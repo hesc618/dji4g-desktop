@@ -57,6 +57,14 @@ struct Message {
     bool unread=false,invalid=false;
     int ref=-1,total=1,seq=1;
     vector<SmsSlot> parts;
+    int received=0;
+    // A 16-bit concatenation reference is offset by 256 to keep the two
+    // namespaces separate. Ports, PID and DCS also have to agree.
+    string encoding;
+    int zoneMinutes=0;
+    bool fragment()const{return !invalid&&ref>=0&&total>1&&total<=255&&seq>=1&&seq<=total;}
+    bool partial()const{return received>0&&received<total;}
+    string store()const{return parts.empty()?string{}:parts.front().store;}
 };
 inline W gsm(const vector<uint8_t>& b,size_t bit,int count){
     static const W table=L"@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1b" L"ÆæßÉ !\"#¤%&'()*+,-./0123456789:;<=>?¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà";
@@ -89,20 +97,25 @@ inline Message decode(const string& hex){
         m.from.resize(len);
         if(ton==16)m.from=L"+"+m.from;
     }
-    p+=(len+1)/2+1;
-    int dcs=next();
+    p+=(len+1)/2;
+    int pid=next(),dcs=next();
+    m.encoding=hex2(pid)+hex2(dcs);
     for(auto prefix:{L"20",L"-",L"-",L" ",L":",L":"})m.time+=prefix+swap(next());
-    next();
+    int zone=next();
+    m.zoneMinutes=((zone&7)*10+(zone>>4))*((zone&8)?-15:15);
     int udl=next(),h=(flags&64)?b.at(p)+1:0;
     if(p+h>b.size())throw invalid_argument("udh");
     for(size_t j=p+1;j<p+h;){
         int type=b.at(j++),n=b.at(j++);
         if(j+n>p+h)throw invalid_argument("ie");
         if((type==0&&n==3)||(type==8&&n==4)){
+            if(m.ref>=0)throw invalid_argument("multiple references");
             m.ref=type==0?b[j]:256+b[j]*256+b[j+1];
             m.seq=b[j+n-1];m.total=b[j+n-2];
             if(m.seq<1||m.seq>m.total)throw invalid_argument("UDH");
-            m.body=L"["+to_wstring(m.seq)+L"/"+to_wstring(m.total)+L"] ";
+        }else if(type==4||type==5||type==36||type==37){
+            m.encoding+=hex2(type)+hex2(n);
+            for(int k=0;k<n;++k)m.encoding+=hex2(b[j+k]);
         }
         j+=n;
     }
@@ -116,36 +129,97 @@ inline Message decode(const string& hex){
     }else {m.body=L"不支持的编码";m.invalid=true;}
     return m;
 }
-// Keep ambiguous and incomplete groups as separate, numbered fragments.
-inline vector<Message> assemble(const vector<Message>& raw){
-    vector<Message> result;
-    vector<bool> consumed(raw.size());
-    for(size_t i=0;i<raw.size();i++){
-        if(consumed[i])continue;
-        Message m=raw[i];
-        if(m.ref>=0&&m.total>1){
-            vector<int> slots(m.total,-1);
-            bool valid=true;
-            for(int j=0;j<int(raw.size());j++){
-                const auto& p=raw[j];
-                if(!m.parts.empty()&&!p.parts.empty()&&m.parts.front().store!=p.parts.front().store)continue;
-                if(p.ref!=m.ref||p.from!=m.from||p.total!=m.total||p.time.substr(0,10)!=m.time.substr(0,10))continue;
-                if(p.seq<1||p.seq>p.total||slots[p.seq-1]!=-1){valid=false;break;}
-                slots[p.seq-1]=j;
-            }
-            if(valid&&find(slots.begin(),slots.end(),-1)==slots.end()){
-                m.body.clear();m.seq=0;m.parts.clear();
-                for(auto j:slots){
-                    consumed[j]=true;
-                    auto& p=raw[j];m.unread|=p.unread;
-                    m.parts.insert(m.parts.end(),p.parts.begin(),p.parts.end());
-                    auto cut=p.body.find(L"] ");
-                    m.body+=p.body.substr(cut==W::npos?0:cut+2);
-                }
-            }
-        }
-        result.push_back(std::move(m));
+// Compare SMSC timestamps across midnight without using the PC's local time
+// zone or DST rules. An 8-bit reference can be reused by the same sender.
+inline int64_t smsSeconds(const Message& m){
+    auto& t=m.time;
+    if(t.size()!=19||t.substr(0,2)!=L"20")return -1;
+    auto two=[&](int i){
+        if(t[i]<'0'||t[i]>'9'||t[i+1]<'0'||t[i+1]>'9')return -1;
+        return int(t[i]-'0')*10+int(t[i+1]-'0');
+    };
+    int y=two(2),mo=two(5),d=two(8),h=two(11),min=two(14),s=two(17);
+    int days[]={31,28+(y%4==0),31,30,31,30,31,31,30,31,30,31};
+    if(y<0||mo<1||mo>12||d<1||d>days[mo-1]||h<0||h>23||min<0||min>59||s<0||s>59)return -1;
+    int64_t n=y*365+(y+3)/4+d;
+    for(int i=1;i<mo;++i)n+=days[i-1];
+    return ((n*24+h)*60+min-m.zoneMinutes)*60+s;
+}
+inline bool sameSmsSeries(const Message& a,const Message& b){
+    if(!a.fragment()||!b.fragment()||a.ref!=b.ref||a.total!=b.total||a.from!=b.from||
+       a.store()!=b.store()||a.encoding!=b.encoding)return false;
+    auto x=smsSeconds(a),y=smsSeconds(b);
+    if(x<0||y<0)return a.time==b.time;
+    return max(x,y)-min(x,y)<=1800;
+}
+// The list and the notification queue share this representation. Text never
+// contains a synthesized sequence prefix, even if it literally begins "[1/2]".
+struct SmsBundle {
+    vector<Message> segments;
+    static bool samePart(const Message& a,const Message& b){
+        return a.seq==b.seq&&a.body==b.body&&a.time==b.time&&a.zoneMinutes==b.zoneMinutes;
     }
+    bool accepts(const Message& m,const vector<Message>& known={})const{
+        if(segments.empty())return true;
+        const auto& first=segments.front();
+        if(!sameSmsSeries(first,m))return false;
+        for(auto& a:segments){
+            if(a.seq==m.seq)return samePart(a,m);
+            // Never let a reordered sequence advance the 30-minute window.
+            if(!sameSmsSeries(a,m))return false;
+        }
+        // If the sender reused a reference, restrict matching to the same
+        // timestamp. At exactly the same second an ambiguous piece is kept
+        // separate: never silently attach it to the wrong deletion group.
+        for(auto& alt:known){
+            if(alt.seq!=first.seq&&alt.seq!=m.seq)continue;
+            auto& part=alt.seq==first.seq?first:m;
+            if(samePart(alt,part)||!sameSmsSeries(alt,part))continue;
+            if(first.time!=m.time||first.zoneMinutes!=m.zoneMinutes||
+               (alt.time==part.time&&alt.zoneMinutes==part.zoneMinutes))return false;
+        }
+        return true;
+    }
+    bool add(const Message& m){
+        auto it=lower_bound(segments.begin(),segments.end(),m.seq,[](auto& a,int n){return a.seq<n;});
+        if(it==segments.end()||it->seq!=m.seq){segments.insert(it,m);return true;}
+        it->unread|=m.unread;
+        for(auto& p:m.parts)if(find(it->parts.begin(),it->parts.end(),p)==it->parts.end())it->parts.push_back(p);
+        return false;
+    }
+    bool complete()const{return !segments.empty()&&int(segments.size())==segments.front().total;}
+    Message joined()const{
+        if(segments.empty())return {};
+        auto out=segments.front();
+        if(!out.fragment())return out;
+        out.received=int(segments.size());out.seq=0;out.parts.clear();out.body.clear();
+        auto missing=[&](int first,int last){
+            if(first>last)return;
+            out.body+=L"〔缺第 "+to_wstring(first);
+            if(last>first)out.body+=L"–"+to_wstring(last);
+            out.body+=L" 段〕";
+        };
+        int next=1;
+        for(auto& p:segments){
+            missing(next,p.seq-1);next=p.seq+1;
+            out.body+=p.body;out.unread|=p.unread;
+            out.parts.insert(out.parts.end(),p.parts.begin(),p.parts.end());
+        }
+        missing(next,out.total);
+        return out;
+    }
+};
+inline vector<Message> assemble(const vector<Message>& raw){
+    vector<SmsBundle> groups;
+    for(auto& m:raw){
+        auto it=groups.end();
+        if(m.fragment())it=find_if(groups.begin(),groups.end(),[&](auto& g){return g.accepts(m,raw);});
+        if(it==groups.end())groups.emplace_back().add(m);
+        else it->add(m);
+    }
+    vector<Message> result;
+    result.reserve(groups.size());
+    for(auto& g:groups)result.push_back(g.joined());
     return result;
 }
 inline vector<Message> inbox(const Lines& lines,const string& store="ME"){

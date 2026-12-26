@@ -4,6 +4,26 @@
 #undef wWinMain
 static LRESULT CALLBACK fixture(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_CREATE)return 0;
+    if(m==WM_APP+71){
+        auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(!a.testOpen)return 0;
+        a.usbPage=true;
+        a.usbResults={{UsbExclusive,16000,16800,0,0,2000},{UsbShared,16080,16240,1,0,2000},
+                      {UsbWinMM,16160,15520,1,0,2000}};
+        a.sound.status=L"已完成，实际听感需在通话中确认";a.testControls();a.redraw();
+        return 0;
+    }
+    if(m==WM_APP+72){
+        auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        const W parts[]={L"本月流量使用提醒\n\n",L"您的套餐剩余流量为 12.6 GB，",L"使用情况可在营业厅查询。"};
+        if(a.tab!=Sms||a.sms.size()!=3)return 0;
+        auto first=a.sms.front();a.sms.erase(a.sms.begin());
+        for(int i:{2,0,1}){
+            auto p=first;p.ref=17;p.total=3;p.seq=i+1;p.body=parts[i];p.parts={{"ME",to_string(10+i),hex2(40+i)}};
+            a.sms.insert(a.sms.begin(),p);
+        }
+        a.capacity=L"ME    5 / 23";a.updateSms();return 0;
+    }
     if(m==WM_APP+70){
         auto& app=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
         if(!app.testOpen)return 0;

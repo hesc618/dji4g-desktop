@@ -46,4 +46,8 @@ MaVo 的[项目许可](https://github.com/moluncn/mavo/blob/0443dfdaf8aec086fd76
 
 设备和音频开发参考 Microsoft 的 [WinUSB 安装文档](https://learn.microsoft.com/en-us/windows-hardware/drivers/usbcon/winusb-installation)和 [WASAPI 音频流说明](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-initialize)。
 
+长短信的 8 位、16 位引用号和分片序号参考 [3GPP TS 23.040 的用户数据头定义](https://www.etsi.org/deliver/etsi_ts/123000_123099/123040/04.02.00_60/ts_123040v040200p.pdf#page=70)。合并等待时间和去重时限由本应用设置。
+
+共享通路参考 Microsoft 的[格式转换标志](https://learn.microsoft.com/en-us/windows/win32/coreaudio/audclnt-streamflags-xxx-constants)、[采集数据包](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudiocaptureclient-getnextpacketsize)和[播放缓冲区余量](https://learn.microsoft.com/en-us/windows/win32/api/audioclient/nf-audioclient-iaudioclient-getcurrentpadding)。临时音频路由的研究参考移远的[通用 UAC 说明](https://forums.quectel.com/uploads/short-url/79VE3yUZiWsTQ5SQ3GnmxyH3mnW.pdf#page=10)。该资料适用的型号与本模块不同，不能作为 QDC507 已支持此功能的证据。
+
 [返回项目首页](../README.md) · [通话与设备前提](PROJECT.md) · [开发接手指南](HANDOVER.md)

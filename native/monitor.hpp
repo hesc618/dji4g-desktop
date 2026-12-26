@@ -8,6 +8,18 @@ struct VoiceSession {
     bool pcm=false;
     int queryFailures=0;
     ULONGLONG nextCheck=0,linger=0;
+    template<class Port> W requestPcm(Port& at){
+        if(!pcm){
+            try{at.ask("AT+QPCMV=1,2");pcm=true;}
+            catch(const Rejected&){return L"QPCMV 被拒绝，仅连接 USB 声卡。无声时请改用语音桥";}
+        }
+        return L"模块已接受 QPCMV 临时路由，挂断后请求关闭";
+    }
+    template<class Port> void releasePcm(Port& at){
+        if(!pcm)return;
+        pcm=false;
+        at.ask("AT+QPCMV=0");
+    }
     void sync(At& at,HWND window,bool force=false){
         auto now=GetTickCount64();
         if(!force&&!at.stream.callEvent&&now<nextCheck)return;
@@ -29,7 +41,7 @@ struct VoiceSession {
             if(!PostMessageW(window,wmCall,epoch,(LPARAM)p))delete p;
         }
         last=c;
-        if(c.status<0&&pcm){pcm=false;try{at.ask("AT+QPCMV=0");}catch(const Rejected&){}}
+        if(c.status<0&&pcm){try{releasePcm(at);}catch(const Rejected&){}}
     }
     void run(At& at,Job& j,HWND h){
         auto c=calls(at.ask("AT+CLCC"));
@@ -48,12 +60,7 @@ struct VoiceSession {
             at.ask("AT+VTS=\""+j.value+"\"");
         }else if(j.kind==Task::UseAudio){
             ensure(c.status==0&&sameParty(j.targetCall,c),L"原通话尚未接通或已切换");
-            if(!pcm&&j.value=="AT"){
-                try{at.ask("AT+QPCMV=1,2");pcm=true;}
-                catch(const Rejected&){
-                    j.note=L"QPCMV 被拒绝，改用 USB 直连。若下行无声，请检查模块语音桥";
-                }
-            }
+            if(j.value=="AT")j.note=requestPcm(at);
         }
         if(j.note.empty())j.note=L"语音状态已更新";
         sync(at,h,true);
@@ -144,6 +151,10 @@ void App::dispatch(){
         if(voice.last.status>=0||voice.linger)PostMessageW(window,wmCall,voice.epoch,0);
         voice={};voice.epoch=epoch;
     };
+    auto releasePcm=[&](){
+        // Never send cleanup to a device that replaced the original one.
+        if(at&&voice.epoch==deviceEpoch.load())try{voice.releasePcm(*at);}catch(...){}
+    };
     HANDLE waits[]={stop.h,kick.h};
     int state=-1;
     auto status=[&](int code){
@@ -164,7 +175,7 @@ void App::dispatch(){
             epoch=deviceEpoch.load();at.reset();resetVoice();attachment.clear();
         }
         if(!listening&&!j&&voice.last.status<0&&GetTickCount64()>=voice.linger){
-            at.reset();status(0);
+            releasePcm();at.reset();status(0);
             WaitForMultipleObjects(2,waits,FALSE,INFINITE);continue;
         }
         W error;
@@ -177,7 +188,7 @@ void App::dispatch(){
             else postSms(std::move(m));
         };
         try{
-            if(j&&j->kind==Task::Reconnect){at.reset();resetVoice();}
+            if(j&&j->kind==Task::Reconnect){releasePcm();at.reset();resetVoice();}
             if(!at){
                 auto attached=pcsetup::inspect();
                 waitForDevice=!attached.roots||attached.state()==pcsetup::State::NeedsDriver;
@@ -206,15 +217,24 @@ void App::dispatch(){
                     announce(std::move(m));
                 }
                 auto now=GetTickCount64();
-                if(now>=watcher.next||!notifications.empty()){
+                bool snapshot=j&&j->all&&(j->kind==Task::AllSms||j->kind==Task::DeleteSms);
+                if(now>=watcher.next||!notifications.empty()||snapshot){
                     try{
                         auto used=at->query("AT+CPMS?","+CPMS:");
                         int count=watcher.count(used);
                         if(count>0&&at->stream.events.empty()&&listening){
                             vector<Message> fresh;
                             if(autoBody)try{
-                                at->checkSms();
-                                fresh=watcher.recent(inbox(at->ask("AT+CMGL=0",15000),watcher.store),count,now);
+                                // A simultaneous CMGL=4 has already marked these slots read.
+                                // Retain their UDH instead of posting a second anonymous alert.
+                                if(snapshot&&j->store==watcher.store)
+                                    fresh=watcher.snapshot(j->messages,count,now);
+                                if(int(fresh.size())<count){
+                                    at->checkSms();
+                                    auto extra=watcher.recent(inbox(at->ask("AT+CMGL=0",15000),watcher.store),
+                                                              count-int(fresh.size()),now);
+                                    for(auto& m:extra)fresh.push_back(std::move(m));
+                                }
                             }catch(const Rejected&){}
                             if(fresh.empty())announce(make_unique<Message>());
                             // Incoming inserts at the front. Present the newest last.
@@ -261,7 +281,7 @@ void App::dispatch(){
                 auto now=GetTickCount64();auto wake=min(watcher.next,voice.nextCheck);
                 if(!j&&!at->stream.callEvent&&at->stream.events.empty())
                     at->idle(stop.h,kick.h,DWORD(wake>now?wake-now:0));
-            }else at.reset();
+            }else{releasePcm();at.reset();}
         }catch(const Rejected& e){
             W stage;
             if(j)switch(j->kind){
@@ -286,6 +306,7 @@ void App::dispatch(){
         if(!error.empty()&&!at&&listening)
             WaitForMultipleObjects(2,waits,FALSE,waitForDevice?INFINITE:8000);
     }
+    releasePcm();
 }
 void App::start(Job j,bool quiet){
     if(busy||quitting||modal){if(!quiet&&busy){note=L"正在访问模块，请稍后重试";redraw();}return;}
@@ -313,7 +334,13 @@ void App::notify(bool test,const Message* message){
     if(!test&&autoBody&&message&&!message->from.empty()){
         auto heading=L"新短信  ·  "+personLabel(message->from);
         auto body=message->body;
-        if(body.size()>246){body.resize(246);body+=L"…";}
+        if(message->partial())heading+=L"  ·  已收 "+to_wstring(message->received)+L"/"+to_wstring(message->total)+L" 段";
+        if(body.size()>246){
+            body.resize(246);
+            if(body.back()>=0xD800&&body.back()<=0xDBFF)body.pop_back();
+            body+=L"…";
+        }
+        if(body.empty())body=L"点击打开收件箱。";
         wcsncpy_s(data.szInfoTitle,heading.c_str(),_TRUNCATE);
         wcsncpy_s(data.szInfo,body.c_str(),_TRUNCATE);
     }
@@ -349,10 +376,24 @@ void App::updateSms(){
     InvalidateRect(ctl[Messages],nullptr,FALSE);
     redraw();
 }
+void App::flushSms(ULONGLONG now){
+    KillTimer(window,10);
+    if(!listening||quitting){notices.clear();return;}
+    auto emit=[&](const Message& m){
+        ++newCount;lastSms=timestamp();notify(false,&m);
+        if(initialized){
+            note=m.partial()?L"长短信尚未收齐，补齐后将更新原消息":
+                !autoBody?L"收到新短信 · 只提醒模式，点击「全部短信」查看":L"收到新短信，可在「短信」页查看";
+            InvalidateRect(ctl[Sms],nullptr,FALSE);redraw();
+        }
+    };
+    auto next=notices.flush(now,emit);
+    if(next&&!SetTimer(window,10,UINT(next>now?next-now:1),nullptr))notices.flush(now,emit,true);
+}
 void App::incoming(unique_ptr<Message> m){
     if(!listening||quitting)return;
-    ++newCount;lastSms=timestamp();
-    notify(false,m.get());
+    const auto now=GetTickCount64();
+    if(!autoBody)*m=Message{};
     if(autoBody&&!m->from.empty()&&!m->parts.empty()&&m->parts.front().store==messageStore()&&showAll){
         const auto& slot=m->parts.front();
         auto existing=find_if(sms.begin(),sms.end(),[&](auto& p){
@@ -360,16 +401,11 @@ void App::incoming(unique_ptr<Message> m){
         });
         if(existing==sms.end()||existing->parts!=m->parts){
             if(existing!=sms.end())sms.erase(existing);
-            sms.insert(sms.begin(),std::move(*m));
+            sms.insert(sms.begin(),*m);
             if(!loaded&&sms.size()>128)sms.pop_back();
             updateSms();
         }
     }
-    if(initialized){
-        note=L"收到新短信，可在「短信」页查看";
-        // A notification-only event must never implicitly fetch or mark unread messages.
-        if(!autoBody&&tab==Sms)note=L"收到新短信 · 只提醒模式，点击「全部短信」查看";
-        InvalidateRect(ctl[Sms],nullptr,FALSE);
-    }
-    redraw();
+    notices.push(*m,now,sms);
+    flushSms(now);
 }

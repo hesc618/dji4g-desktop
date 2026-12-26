@@ -17,16 +17,19 @@ void App::voiceButtons(){
     button(RouteHelp,L"高级设置",788,530,152,38);
     button(AudioCheck,L"刷新设备",618,530,154,38);
     button(VoiceGuide,L"使用引导",618,530,154,38);
-    button(Route,L"通话方式",618,205,322,38);
-    button(VoiceGain,L"原始音量",759,258,181,36);
+    button(Route,L"通话方式",618,184,322,36);
+    button(UsbTransport,L"自动",724,230,216,36);
+    items[UsbTransport]={L"自动 · 优先独占",L"WASAPI 独占",L"WASAPI 共享",L"WinMM 兼容"};
+    select(UsbTransport,UsbAuto);
+    button(VoiceGain,L"原始音量",724,276,216,36);
     items[VoiceGain]={L"原始音量",L"放大 2 倍",L"放大 4 倍"};
     select(VoiceGain,route.level==4?2:route.level==2?1:0);
-    button(VoiceAuto,L"自动连接",759,309,181,36);
+    button(VoiceAuto,L"自动连接",724,322,216,36);
     button(VoiceInspect,L"音频诊断",618,421,154);
     button(VoiceReset,L"重建连接",786,421,154);
     button(VoiceImport,L"导入本地 APK",618,469,154);
     button(VoiceStop,L"停止并关闭自动",786,469,154);
-    items[Route]={L"USB 直连 · 电脑麦克风和扬声器",L"AT 请求 · 失败后 USB 直连",L"仅模块声卡 · 外部应用接管"};
+    items[Route]={L"语音桥 + USB 声卡（推荐）",L"AT 临时路由 · 接通后请求",L"外部应用接管音频",L"仅 USB 声卡 · 不启停语音桥"};
     select(Route,0);
     if(route.live){
         auto saved=[](LPCWSTR key)->W{
@@ -48,7 +51,7 @@ void App::voiceControls(){
     enabled(AttachAudio,usable&&active&&hostAudio&&!route.attaching);
     const bool phone=tab==Voice&&!testOpen,basic=phone&&!voiceAdvanced;
     bool setup=pc.voice()&&ports.usb()&&route.missingPackages();
-    bool needsHelp=basic&&idle&&hostAudio&&(route.preparing()||(!route.running()&&!route.scheduledStart&&
+    bool needsHelp=basic&&idle&&useBridge()&&(route.preparing()||(!route.running()&&!route.scheduledStart&&
         !route.enableOnceReady&&(route.missingPackages()||route.state==11||route.state==10||route.state==17)));
     visible(RouteHelp,phone);visible(AudioCheck,phone&&!needsHelp);
     visible(VoiceGuide,needsHelp);
@@ -57,21 +60,23 @@ void App::voiceControls(){
     enabled(VoiceGuide,!testing&&!quitting&&!route.download.cancelled());
     for(int id:{Mic,Speaker})visible(id,basic&&hostAudio);
     for(int id:{Mute,AttachAudio})visible(id,basic&&active&&hostAudio);
-    for(int id:{Route,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop})
+    for(int id:{Route,UsbTransport,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop})
         visible(id,phone&&voiceAdvanced);
     enabled(RouteHelp,!quitting);
     set(RouteHelp,voiceAdvanced?L"返回通话设备":L"高级设置");
-    set(VoiceAuto,route.automatic?L"已开启":L"已关闭");
+    set(VoiceAuto,!useBridge()?L"本模式不启用":route.automatic?L"已开启":L"已关闭");
+    enabled(UsbTransport,hostAudio&&!testing&&!bridge&&!route.attaching&&!route.running()&&
+                         (!busy||quietRefresh)&&(idle||active));
     enabled(VoiceGain,hostAudio&&!testing);
-    enabled(VoiceAuto,hostAudio&&!testing&&!route.running()&&idle);
+    enabled(VoiceAuto,useBridge()&&!testing&&!route.running()&&idle);
     enabled(VoiceInspect,!testing);
-    bool change=usable&&idle&&!route.running()&&!testing&&!bridge;
+    bool change=useBridge()&&usable&&idle&&!route.running()&&!testing&&!bridge;
     enabled(VoiceReset,change&&hostAudio);
     enabled(VoiceImport,change);
     enabled(VoiceStop,change&&route.state!=20);
     set(AudioCheck,voiceAdvanced?L"重新检测":L"刷新设备");
     set(AttachAudio,route.attaching?L"正在接入…":bridge?L"断开音频":hostAudio?L"接入音频":L"外部接管");
-    enabled(Route,!bridge&&!route.attaching&&!route.preparing()&&!route.enableOnceReady);
+    enabled(Route,usable&&!bridge&&!route.attaching&&!route.running()&&!route.enableOnceReady&&(idle||active));
     enabled(Mic,!bridge&&!route.attaching&&hostAudio&&!ports.mic.empty());
     enabled(Speaker,!bridge&&!route.attaching&&hostAudio&&!ports.play.empty());
     enabled(AudioCheck,!bridge&&!route.attaching&&!route.running());
@@ -89,19 +94,23 @@ void App::voicePage(Canvas c){
     c.text(L"通话中可发送 DTMF",239,544,151,27,12,muted);
     bool endpoints=selAudio();
     bool ready=audioReady();
-    W state=!hostAudio?L"外部接管":!ports.usb()?L"未连接":!endpoints?L"缺少设备":route.label();
+    W state=!hostAudio?L"外部接管":!ports.usb()?L"未连接":!endpoints?L"缺少设备":
+        usbOnly?L"仅声卡":probeAT?L"AT 路由":route.label();
     c.text(voiceAdvanced?L"高级设置":L"通话设备",618,119,188,32,17,ink,600);
     c.fill(839,122,101,28,ready?RGB(221,246,237):bg,14);
     c.fill(850,133,7,7,ready?accent:muted,4);
     c.text(state,860,121,76,29,12,ready?accent:muted,550,DT_CENTER);
-    auto hint=!hostAudio?L"声音由外部应用处理":!ports.usb()?L"请连接带 USB 声卡的模块":!endpoints?L"请连接麦克风和扬声器，再刷新设备":route.detail();
+    W hint=!hostAudio?L"声音由外部应用处理":!ports.usb()?L"请连接带 USB 声卡的模块":!endpoints?L"请连接麦克风和扬声器，再刷新设备":
+        !useBridge()?(route.available()?L"已有语音通道，切换不会停止它":L"本模式不启动语音桥，实际声音需通话验证"):route.detail();
     if(voiceAdvanced){
-        c.text(L"通话方式",619,171,310,25,13,muted);
-        c.text(L"对方音量",619,259,130,34,14,ink);
-        c.text(L"自动连接",619,310,130,34,14,ink);
-        c.fill(618,359,322,1,faint);
-        c.text(L"语音桥维护",619,372,130,32,14,ink,600);
-        c.text(L"重建可能短暂断网",756,372,183,32,12,muted,400,DT_RIGHT);
+        c.text(L"通话方式",619,153,117,26,13,muted);
+        c.text(L"方式与传输仅本次运行有效",717,153,223,26,12,muted,400,DT_RIGHT);
+        c.text(L"USB 传输",619,231,102,34,14,ink);
+        c.text(L"对方音量",619,277,102,34,14,ink);
+        c.text(L"自动连接",619,323,102,34,14,ink);
+        c.fill(618,374,322,1,faint);
+        c.text(L"语音桥维护",619,381,110,32,14,ink,600);
+        c.text(useBridge()?L"重建可能短暂断网":L"当前方式不控制语音桥",727,381,213,32,12,muted,400,DT_RIGHT);
         return;
     }
     c.text(hint,619,155,322,23,12,muted);
@@ -116,7 +125,12 @@ void App::voicePage(Canvas c){
     if(currentCall.status==0&&hostAudio){
         c.text(soundInfo,619,460,324,30,13,accent);
         c.text(soundDetail,619,489,326,26,12,muted);
-    }else if(hostAudio&&pc.voice()&&ports.usb()&&(route.preparing()||route.missingPackages())){
+    }else if(usbOnly||probeAT){
+        c.fill(618,386,322,114,bg,12);
+        c.text(usbOnly?L"仅使用现有 USB 声卡":L"接通后请求 QPCMV",634,398,292,30,14,ink,600);
+        c.text(usbOnly?L"电脑麦克风 → 模块 → 电话对端":L"被拒绝时尝试现有 USB 声卡。",634,431,293,24,12,muted);
+        c.text(usbOnly?L"电话对端 → 模块 → 电脑扬声器":L"仅关闭本次成功开启的临时路由。",634,458,293,24,12,muted);
+    }else if(useBridge()&&pc.voice()&&ports.usb()&&(route.preparing()||route.missingPackages())){
         c.fill(618,386,322,114,bg,12);
         c.text(route.preparing()?L"正在准备通话":L"按需启用电脑音频",634,398,292,30,14,ink,600);
         c.text(L"启用时从 GitHub 补齐缺件，约 13 MiB。",634,431,293,24,12,muted);
@@ -139,7 +153,7 @@ void App::beginSound(){
         ensure(actual.same(ports),L"设备发生变化，请重新检测");
         auto b=make_unique<VoiceBridge>();
         b->gain=route.level;b->mute=micMuted;
-        b->begin(actual,actual.mic.at(in),actual.play.at(out),window,wmAudioError,++audioGeneration);
+        b->begin(actual,actual.mic.at(in),actual.play.at(out),window,wmAudioError,++audioGeneration,sel(UsbTransport));
         bridge=std::move(b);upFrames=downFrames=0;
         soundInfo=L"正在打开音频设备…";soundDetail=L"等候模块送入首帧";
     }catch(const W& e){soundInfo=e;}
@@ -154,9 +168,9 @@ void App::voiceMeter(){
     };
     soundInfo=L"上行  "+reading(bridge->up,upFrames)+L"     下行  "+reading(bridge->down,downFrames);
     auto& rx=bridge->down;
-    W mode=bridge->path==1?L"原生 8 kHz":L"共享 8 kHz";
+    W mode=usbModeName(bridge->path);
     soundDetail=rx.digitalSilence()?L"模块下行接近静音，可断开音频再接入":
-        mode+L"  ·  收 "+to_wstring(rx.frames.load())+L" 帧  ·  播 "+to_wstring(rx.completed.load())+L" 帧";
+        mode+L"  ·  收 "+to_wstring(rx.frames.load())+L"  ·  "+(bridge->sharedHost?L"送播 ":L"播 ")+to_wstring(rx.completed.load());
     auto r=rc(615,457,330,60);InvalidateRect(window,&r,FALSE);
 }
 void App::callState(Call c){
@@ -192,7 +206,7 @@ void App::callState(Call c){
     }
     bool ended=c.status<0&&currentCall.status>=0;
     currentCall=std::move(c);
-    if(connect){++callId;route.retried=false;}
+    if(connect){++callId;route.retried=false;pcmStatus.clear();}
     if(ended)warmUntil=0;
     if(ended&&route.probeDue){route.retries=0;scheduleRoute(1200);}
     if(testOpen&&currentCall.status>=0)leaveTest();
@@ -224,6 +238,10 @@ void App::voiceAction(int id,int){
         set(CallNum,phone);return;
     }
     if(id==CallNum)return;
+    if(id==UsbTransport){
+        if(hostAudio&&!bridge&&!route.attaching)note=L"USB 传输  ·  "+usbModeName(sel(UsbTransport))+L"    下次接入音频时使用";
+        redraw();return;
+    }
     if(id==Mic||id==Speaker){rememberDevice(id);redraw();return;}
     if(busy&&quietRefresh&&(id==Answer||id==Hang||id==AttachAudio)){
         queuedCallAction=id;queuedParty=currentCall;
@@ -237,7 +255,10 @@ void App::voiceAction(int id,int){
             W number=get(CallNum);
             dialCommand(number);
             modal=true;
-            int answer=MessageBoxW(window,(L"呼叫 "+number+L"？可能产生话费。\n"+(route.automatic&&hostAudio?L"接通后自动重建临时语音桥，可能短暂断网。":L"接通后启用所选音频路径。")).c_str(),
+            W info=route.automatic&&useBridge()?L"接通后自动重建临时语音桥，可能短暂断网。":
+                probeAT?L"接通后请求临时 USB 音频路由，模块可能拒绝。":
+                usbOnly?L"仅使用现有声卡，模块未提供语音路由时可能无声。":L"接通后启用所选音频路径。";
+            int answer=MessageBoxW(window,(L"呼叫 "+number+L"？可能产生话费。\n"+info).c_str(),
                 L"拨打电话",MB_OKCANCEL|MB_ICONINFORMATION);
             modal=false;if(answer!=IDOK||busy)return;
             if(currentCall.status>=0)return;
@@ -251,14 +272,16 @@ void App::voiceAction(int id,int){
         case Hang:++callId;warmUntil=0;resetAttachment();releaseSound(true);audioDeadline=0;wantAudio=false;j.targetCall=currentCall;j.kind=Task::DropCall;break;
         case Mute:if(bridge){micMuted=!micMuted;bridge->mute=micMuted;}voiceControls();return;
         case Route:
-            if(bridge||route.attaching)return;
-            hostAudio=sel(Route)!=2;probeAT=sel(Route)==1;
-            if(hostAudio&&currentCall.status<0)scheduleRoute(200);
-            else{KillTimer(window,6);route.scheduledStart=false;}
+            if(bridge||route.attaching||route.running()||route.enableOnceReady)return;
+            hostAudio=sel(Route)!=2;probeAT=sel(Route)==1;usbOnly=sel(Route)==3;
+            warmUntil=0;
+            if(useBridge()&&currentCall.status<0)scheduleRoute(200);
+            else{KillTimer(window,6);route.scheduledStart=false;route.probeDue=false;route.inspectOnce=false;}
             soundInfo=!hostAudio?L"外部应用接管，电脑端未采集":currentCall.status==0?L"点击「接入音频」使用所选设备":L"通话接通后才打开音频设备";
+            note=!useBridge()&&route.available()?L"已运行的语音通道不会被关闭，本次切换只改变电脑端行为":soundInfo;
             voiceControls();redraw();return;
         case AudioCheck:
-            findDevices();route.retries=0;route.inspectOnce=true;scheduleRoute(100);voiceControls();redraw();return;
+            findDevices();route.retries=0;route.inspectOnce=useBridge();scheduleRoute(100);voiceControls();redraw();return;
         case AttachAudio:
             if(busy||currentCall.status!=0||!hostAudio||route.attaching)return;
             if(bridge){++callId;releaseSound(true);soundInfo=L"已断开电脑音频，可更换设备后重新接入";voiceControls();redraw();return;}

@@ -43,6 +43,31 @@ namespace sim{
 #include "../native/audio_test.hpp"
 int main(){
     try{
+        UsbTestResult probe{UsbShared,16000,16000,1,0,2000};
+        ensure(probe.passed(),L"silent USB frames still prove transport");
+        probe.rx=0;ensure(!probe.passed(),L"playback alone is insufficient");
+        probe.rx=16000;probe.fault=E_ABORT;ensure(!probe.passed(),L"cancelled USB probe");
+        for(int t=0;t<100;++t){
+            PcmFifo mic,radioOut,radioIn,speaker;
+            AudioPipe up,down;
+            array<short,160> data{},rendered{};
+            data.fill(12000);mic.push(data.data(),80);
+            VoiceBridge::transfer(mic,radioOut,up,false,1);
+            ensure(!radioOut.used&&mic.used==80,L"shared partial packet");
+            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,false,1);
+            data.fill(-17000);radioIn.push(data.data(),160);
+            VoiceBridge::transfer(radioIn,speaker,down,false,2);
+            ensure(speaker.pop(rendered.data(),160)==160&&rendered[159]==-32768&&down.maximum==17000,L"downlink gain and saturation");
+            ensure(radioOut.pop(rendered.data(),160)==160&&rendered[0]==12000&&up.maximum==12000,L"uplink independent of gain");
+            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,true,1);
+            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,false,1);
+            ensure(radioOut.pop(rendered.data(),160)==160&&!rendered[79]&&rendered[80]==-17000,L"no pre-unmute samples");
+            for(int i=0;i<20;++i){
+                radioIn.push(data.data(),160);VoiceBridge::transfer(radioIn,speaker,down,false,1);
+            }
+            ensure(speaker.used==960&&down.dropped==14,L"bounded independent playback");
+        }
+        puts("100 bidirectional shared PCM runs, mute boundary, gain clipping, overflow and USB thresholds passed.");
         // Simulate the call path independently of the device-test page.
         for(int t=0;t<100;++t){
             AudioPipe pipe;pipe.openOutput(0);pipe.openInput(0);

@@ -44,6 +44,7 @@ void App::finish(unique_ptr<Job> j){
         drain();return;
     }
     if(!quitting&&j->kind==Task::UseAudio&&acceptAudioJob(*j)){
+        if(j->value=="AT")pcmStatus=j->error.empty()?j->note:j->error;
         if(j->error.empty())connectSound(j->afterRoute);
         else{resetAttachment();soundInfo=L"通话状态未确认，请重新接入";}
     }
@@ -75,7 +76,7 @@ void App::finish(unique_ptr<Job> j){
         s=std::move(j->state);
         if(tab==Sms&&gainedInbox&&s.ready&&s.format==L"PDU"&&!loaded)inboxQueued=true;
         syncRecord(j->record);
-        if(!s.ready&&(!sms.empty()||loaded))command(Clear,0);
+        if(!s.ready){forgetNotices();if(!sms.empty()||loaded)command(Clear,0);}
         if(IsWindowVisible(window)&&rates.index!=s.link.index)rates.sample(s.link.index);
     }
     if(!j->gotState&&(j->kind==Task::ResumePlan||j->kind==Task::ClearRecord||
@@ -86,6 +87,8 @@ void App::finish(unique_ptr<Job> j){
             loaded=true;capacity=j->capacity;showAll=j->all;
             if(j->store=="ME")s.storage=capacity;
             sms=std::move(j->messages);
+            if(j->kind==Task::DeleteSms)notices.erase(j->erase);
+            if(autoBody&&listening){notices.include(sms,GetTickCount64());flushSms(GetTickCount64());}
             updateSms();if(showAll)newCount=0;InvalidateRect(ctl[Sms],nullptr,FALSE);
         }
         if(!silent||note.empty()){
@@ -95,7 +98,7 @@ void App::finish(unique_ptr<Job> j){
         }
     }else{
         note=j->error;
-        if(j->kind==Task::DeleteSms){command(Clear,0);inboxQueued=tab==Sms;}
+        if(j->kind==Task::DeleteSms){notices.erase(j->erase);command(Clear,0);inboxQueued=tab==Sms;}
         if(j->kind==Task::Read||j->kind==Task::Reconnect){
             s={};syncRecord({opt::pendingRestore()});rates={};command(Clear,0);
             editable.clear();items[Cid].clear();select(Cid,-1);
@@ -209,7 +212,7 @@ void App::command(int id,int code){
     };
     try{
         Job j;
-        if(id==VoiceGuide&&tab==Voice&&!testOpen){
+        if(id==VoiceGuide&&tab==Voice&&!testOpen&&useBridge()){
             if(route.preparing()||(pc.voice()&&ports.usb()&&route.missingPackages()))prepareVoice();
             else{page(Overview);guideAction(Guide);}
             return;
@@ -218,8 +221,8 @@ void App::command(int id,int code){
         if((id>=Directory&&id<=BookSms)||id==SaveSender){peopleAction(id,code);return;}
         if(id>=Priority&&id<=UndoPlan){priorityAction(id,code);return;}
         if(picker(id)&&code==BN_CLICKED){pick(id);return;}
-        if(id>=DeviceTests&&id<=RescanAudio){testCommand(id,code);return;}
-        if(id>=Voice&&id<Optimize){voiceAction(id,code);return;}
+        if((id>=DeviceTests&&id<=RescanAudio)||id==TestUsb||id==TestReturn){testCommand(id,code);return;}
+        if((id>=Voice&&id<Optimize)||id==UsbTransport){voiceAction(id,code);return;}
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
@@ -302,6 +305,7 @@ void App::command(int id,int code){
         case LoadAll:case LoadRead:
             j.kind=id==LoadAll?Task::AllSms:Task::ReadOnlySms;start(std::move(j));break;
         case Send:{
+            if(busy||modal||quitting||!composing||tab!=Sms)break;
             auto phone=get(Phone),body=get(Body);
             j.value=submit(phone,body);
             if(confirm(L"发送至 "+phone+L"   ·   运营商可能收费\n\n"+body)){j.kind=Task::Submit;start(std::move(j));}

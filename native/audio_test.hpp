@@ -2,6 +2,29 @@
 #include "voice.hpp"
 #include <cmath>
 
+// A short-lived worker, created only by the explicit USB-test button. Window
+// messages carry the run number, never pointers into a worker that may be gone.
+struct UsbTrial {
+    Handle cancel;
+    thread worker;
+    array<UsbTestResult,3> results{};
+    atomic<unsigned> done{0};
+    void start(AudioPorts ports,HWND owner,UINT msg,UINT_PTR generation){
+        cancel.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        ensure(cancel.h!=nullptr,L"无法创建 USB 测试事件");
+        worker=thread([this,ports=std::move(ports),owner,msg,generation]{
+            for(unsigned i=0;i<results.size();++i){
+                if(WaitForSingleObject(cancel.h,0)!=WAIT_TIMEOUT)return;
+                try{results[i]=testUsbTransport(ports,int(i+1),cancel.h);}
+                catch(...){results[i].mode=int(i+1);results[i].fault=E_FAIL;}
+                done=i+1;
+                if(!PostMessageW(owner,msg,generation,0))return;
+            }
+        });
+    }
+    ~UsbTrial(){if(worker.joinable()){SetEvent(cancel.h);worker.join();}}
+};
+
 // The test uses the same 8 kHz mono path as a call. All WinMM callbacks are
 // window messages; the UI thread owns the buffers for the whole session.
 struct SoundTest{

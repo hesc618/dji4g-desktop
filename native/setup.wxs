@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-  <Product Id="{15FACABB-DF0F-4DFC-AF66-61DB6F675058}" Name="DJI 4G Desktop" Language="1033" Version="2.7.0" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
+  <Product Id="{41BFD058-20F3-46C3-A00C-B9FB01B5C633}" Name="DJI 4G Desktop" Language="1033" Version="2.8.0" Manufacturer="DJI4G Desktop Project" UpgradeCode="{75CFC416-857D-46C4-8ED1-40E07261DB86}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" Platform="x64"/>
     <!-- Keep the common per-user component installed so an upgrade doesn't
          run the old product's preference and startup-link uninstall cleanup. -->

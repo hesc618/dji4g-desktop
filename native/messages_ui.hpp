@@ -135,7 +135,9 @@ void App::paintSms(Canvas c){
         auto& m=display[selectedMessage];
         c.text(personLabel(m.from,true),576,187,batch?358:250,32,17,ink,650);
         if(batch)c.text(L"已选 "+to_wstring(marked.size())+L" 条 · 点击消息切换勾选",577,526,239,38,13,accent);
-        c.text(m.time+(m.total>1&&!m.seq?L"    ·    已合并 "+to_wstring(m.total)+L" 段":L""),577,218,355,23,12,muted);
+        W status=m.partial()?L"    ·    已收 "+to_wstring(m.received)+L" / "+to_wstring(m.total)+L" 段":
+            m.received>1?L"    ·    已合并 "+to_wstring(m.total)+L" 段":L"";
+        c.text(m.time+status,577,218,355,23,12,m.partial()?accent:muted);
         c.fill(575,504,364,1,faint);
     }else{
         c.fill(710,269,90,90,RGB(222,244,238),45);
@@ -154,8 +156,15 @@ void App::removeSms(){
         parts.insert(parts.end(),group.begin(),group.end());
     }
     if(parts.empty())return;
+    const auto epoch=deviceEpoch.load();
+    auto verify=[&](){
+        ensure(epoch==deviceEpoch.load()&&all_of(selection.begin(),selection.end(),[&](const auto& group){
+            return any_of(display.begin(),display.end(),[&](const Message& m){return m.parts==group;});
+        }),L"所选短信已变化，请重新确认分段后再删除");
+    };
     W box=messageStore()=="SM"?L"SIM 卡":L"模块";
     int choice=popup(RemoveSms,{L"仅从当前列表移除",L"从"+box+L"永久删除…"});
+    if(choice==0||choice==1)verify();
     if(choice==0){
         sms.erase(remove_if(sms.begin(),sms.end(),[&](auto& m){return containsSlot(parts,m);}),sms.end());
         marked.clear();batch=false;updateSms();note=L"仅从列表移除，重新加载可恢复";redraw();
@@ -171,5 +180,5 @@ void App::removeSms(){
     modal=true;
     int answer=MessageBoxW(window,text.c_str(),L"删除短信",MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2);
     modal=false;
-    if(answer==IDYES){Job j;j.kind=Task::DeleteSms;j.erase=std::move(parts);start(std::move(j));}
+    if(answer==IDYES){verify();Job j;j.kind=Task::DeleteSms;j.erase=std::move(parts);start(std::move(j));}
 }

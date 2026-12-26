@@ -55,7 +55,9 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case WM_COMMAND:if(a.initialized)a.command(LOWORD(w),HIWORD(w));return 0;
     case wmDone:a.finish(unique_ptr<Job>((Job*)l));return 0;
     case MM_WIM_DATA:case MM_WOM_DONE:a.testEvent(msg,w,l);return 0;
+    case wmUsbTrial:a.receiveUsbTest(w);return 0;
     case WM_TIMER:
+        if(w==10){a.flushSms(GetTickCount64());return 0;}
         if(w==9){
             if(!a.route.preparing()){KillTimer(h,9);return 0;}
             if(!a.initialized||!IsWindowVisible(h)||IsIconic(h))return 0;
@@ -133,6 +135,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(l==WM_RBUTTONUP)a.trayMenu();
         return 0;
     case WM_DESTROY:
+        a.usbTest.reset();
         KillTimer(h,6);a.route.live=false;a.route.cancelSetup();a.route.finish();a.sound.reset();a.bridge.reset();a.halt();
         {MSG m{};while(PeekMessageW(&m,h,wmBench,wmBench,PM_REMOVE))delete (opt::Update*)m.lParam;
         while(PeekMessageW(&m,h,wmCall,wmCall,PM_REMOVE))delete (Call*)m.lParam;

@@ -82,6 +82,7 @@ void App::extra(int id,int code){
         modal=true;MessageBoxW(window,s.phone.c_str(),L"SIM 自报的本机号码",MB_OK|MB_ICONINFORMATION);modal=false;return;
     }
     if(id==AutoBody){
+        forgetNotices();
         DWORD on=autoBody?0:1;
         autoBody=on!=0;RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"AutoBody",REG_DWORD,&on,sizeof on);
         controls();redraw();return;
@@ -104,6 +105,7 @@ void App::extra(int id,int code){
         radioControls();priorityControls();redraw();return;
     }
     if(id==Watch){
+        forgetNotices();
         DWORD on=listening?0:1;
         listening=on!=0;
         RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"Listen",REG_DWORD,&on,sizeof on);

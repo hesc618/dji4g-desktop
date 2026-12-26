@@ -1,8 +1,10 @@
 // Drive actual Win32 controls on an isolated window with synthetic state. No USB worker.
 #include "../native/device.hpp"
+#include "../native/usb_audio.hpp"
 #include <commdlg.h>
 #include <shellapi.h>
 #include <iostream>
+#include <functional>
 #include <set>
 #include <cstdio>
 namespace qa {
@@ -33,7 +35,13 @@ LSTATUS noRegistry(HKEY,LPCWSTR,LPCWSTR,DWORD,LPDWORD,PVOID,LPDWORD){return ERRO
 LSTATUS noPriority(HKEY,LPCSTR,LPCSTR,DWORD,LPDWORD,PVOID,LPDWORD){return ERROR_FILE_NOT_FOUND;}
 LSTATUS noPersist(HKEY,LPCWSTR,LPCWSTR,DWORD,LPCVOID,DWORD){return ERROR_SUCCESS;}
 BOOL noNotifications(DWORD,PNOTIFYICONDATAW data){++trayCalls;notification=data->szInfo;return TRUE;}
-int noDialog(HWND,LPCWSTR,LPCWSTR,UINT){++dialogs;auto r=answer;answer=IDCANCEL;return r;}
+function<void()> duringDialog;
+int noDialog(HWND,LPCWSTR,LPCWSTR,UINT){
+    ++dialogs;auto r=answer;answer=IDCANCEL;
+    auto cb=std::move(duringDialog);duringDialog=nullptr;
+    if(cb)cb();
+    return r;
+}
 HINSTANCE noShell(HWND,LPCWSTR,LPCWSTR target,LPCWSTR,LPCWSTR,INT){
     wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);
     W local(path);local.resize(local.find_last_of(L"\\")+1);
@@ -88,9 +96,16 @@ BOOL testTray(HMENU h,UINT flags,int x,int y,int reserved,HWND owner,const RECT*
 #define TrackPopupMenuEx qa::testMenu
 #define TrackPopupMenu qa::testTray
 #define SetForegroundWindow(x) ((void)0)
+// This fixture supplies its own endpoints. Letting every mock window discover
+// the user's audio devices also starts unrelated COM and audio service workers
+// asynchronously in the middle of the GUI resource measurements.
+#define waveInGetNumDevs() 0u
+#define waveOutGetNumDevs() 0u
 #define wWinMain MainUnderTest
 #include "../native/main.cpp"
 #undef wWinMain
+#undef waveOutGetNumDevs
+#undef waveInGetNumDevs
 #undef home
 #undef SHGetFolderPathW
 #undef GetSaveFileNameW
@@ -320,13 +335,35 @@ struct Window {
         a.set(Apn,L"foo.net");click(SetApn);ok(!a.pending,"cancel APN confirmation");
         page(Voice);ok(!visible(Route)&&visible(Mic)&&!visible(Mute)&&!visible(VoiceReset),"simple phone view");
         click(RouteHelp);verifyLayout();ok(visible(Route)&&!visible(Mic)&&visible(VoiceReset),"advanced panel");
-        dropdown(Route,1);ok(a.probeAT&&a.hostAudio,"AT mode");
-        dropdown(Route,2);ok(!a.hostAudio&&!enabled(Mic)&&!enabled(Speaker),"external only");
+        ok(visible(UsbTransport)&&a.sel(UsbTransport)==UsbAuto,"default USB selector");
+        for(int n:{UsbExclusive,UsbShared,UsbWinMM,UsbAuto})dropdown(UsbTransport,n);
+        dropdown(Route,1);ok(a.probeAT&&a.hostAudio&&!a.useBridge()&&!enabled(VoiceAuto),"AT mode");
+        dropdown(Route,2);ok(!a.hostAudio&&!enabled(Mic)&&!enabled(Speaker)&&!enabled(UsbTransport),"external only");
+        dropdown(Route,3);ok(a.hostAudio&&a.usbOnly&&!a.useBridge()&&enabled(UsbTransport)&&
+            !enabled(VoiceReset)&&!enabled(VoiceImport)&&!enabled(VoiceStop),"USB only never manages the module");
+        a.route.live=true;a.route.automatic=true;a.currentCall={0,L"12345",true};
+        a.bridge=make_unique<VoiceBridge>();a.bridge->down.frames=300;a.retrySound(3);a.warmSound();
+        ok(a.bridge&&!a.route.running()&&!a.route.retried&&!a.warmUntil,"no bridge retry on USB only silence");
+        a.bridge.reset();a.currentCall={};a.route.live=false;a.voiceControls();
         dropdown(Route,0);dropdown(VoiceGain,2);ok(a.route.level==4,"adjust receive gain");
         dropdown(VoiceGain,0);click(VoiceAuto);ok(!a.route.automatic&&!a.route.scheduledStart,"disable automatic route");
         click(VoiceAuto);ok(a.route.automatic&&!a.route.live&&!a.route.running(),"isolated preview never launches a helper");
         click(RouteHelp);dropdown(Mic,1);dropdown(Speaker,1);verifyLayout();
         click(DeviceTests);verifyLayout();ok(a.testOpen&&!visible(Hang)&&visible(TestStop),"audio subpage");
+        ok(!visible(UsbTransport)&&visible(TestUsb)&&!visible(TestReturn),"USB test is explicit");
+        a.ports.source=3;a.ports.sink=4;
+        a.usbTest=make_unique<UsbTrial>();a.usbPage=true;++a.usbGeneration;a.testControls();
+        ok(!enabled(TestUsb)&&!enabled(ClipStart)&&enabled(TestStop),"probe and local recording are mutually exclusive");
+        a.usbTest->done=1;SendMessageW(h,wmUsbTrial,a.usbGeneration-1,0);
+        ok(a.usbResults.empty(),"stale USB completion ignored");
+        SendMessageW(h,wmUsbTrial,a.usbGeneration,0);ok(a.usbResults.size()==1&&a.usbTest,"partial USB results");
+        a.usbTest->done=3;SendMessageW(h,wmUsbTrial,a.usbGeneration,0);
+        ok(!a.usbTest&&a.usbResults.size()==3&&visible(TestReturn)&&!visible(PlayClip),"completed USB table");
+        verifyLayout();click(TestReturn);ok(!a.usbPage&&visible(PlayClip),"return to 5-second recorder");
+        a.usbTest=make_unique<UsbTrial>();a.usbPage=true;a.testControls();
+        auto token=a.usbGeneration;click(TestStop);SendMessageW(h,wmUsbTrial,token,0);
+        ok(!a.usbTest&&!a.soundBusy()&&a.usbGeneration!=token,"stopped USB check cannot reappear");
+        click(TestReturn);
         a.items[TestIn]={L"麦克风 A",L"麦克风 B"};a.items[TestOut]={L"输出 A",L"输出 B"};
         a.items[Mic]=a.items[TestIn];a.items[Speaker]=a.items[TestOut];
         a.ports.mic={0,1};a.ports.play={1,2};a.select(TestIn,0);a.select(TestOut,0);a.testControls();
@@ -656,6 +693,74 @@ struct Window {
         ok(gdi2<=gdi+1&&user2<=user+1&&end<=start+4,"unbounded GUI resources");
         ShowWindow(h,SW_HIDE);
     }
+    static void pcmRoute(){
+        struct PcmPort{
+            bool deny=false;
+            vector<string> calls;
+            void ask(string s){calls.push_back(s);if(deny)throw Rejected{L"ERROR"};}
+        } port;
+        VoiceSession session;
+        session.releasePcm(port);
+        port.deny=true;auto status=session.requestPcm(port);session.releasePcm(port);
+        ok(!session.pcm&&port.calls==vector<string>{"AT+QPCMV=1,2"}&&status.find(L"拒绝")!=W::npos,
+           "no release after rejected route");
+        port.deny=false;port.calls.clear();session.requestPcm(port);session.requestPcm(port);
+        session.releasePcm(port);session.releasePcm(port);
+        ok(!session.pcm&&port.calls==vector<string>{"AT+QPCMV=1,2","AT+QPCMV=0"},"single enable and matching cleanup");
+    }
+    void interruptProbe(){
+        page(Voice);click(DeviceTests);
+        a.usbTest=make_unique<UsbTrial>();a.usbPage=true;
+        auto generation=++a.usbGeneration;
+        a.bookOK=false;a.callState({4,L"12345",true});
+        ok(!a.testOpen&&!a.usbTest&&!a.usbPage&&visible(Answer)&&enabled(Answer),"incoming call cancels USB test");
+        SendMessageW(h,wmUsbTrial,generation,0);
+        ok(a.usbResults.empty()&&!a.pending&&!a.bridge,"stale completion cannot attach audio or answer");
+        a.callState({});
+    }
+    void longSms(){
+        page(Sms);a.sms.clear();a.updateSms();
+        int before=trayCalls;
+        auto part=[&](int seq){
+            auto v=sms(to_string(seq),L"12345",W(1,L"甲乙丙"[seq-1]));
+            v.total=3;v.ref=8;v.seq=seq;
+            SendMessageW(h,wmIncoming,a.deviceEpoch.load(),LPARAM(new Message(v)));
+        };
+        part(3);part(1);part(1);
+        ok(trayCalls==before&&!a.newCount&&a.display.size()==1&&a.display[0].partial()&&
+           a.display[0].received==2&&a.get(Detail).find(L"缺第 2 段")!=W::npos,"one row, no notification until complete");
+        click(Batch);click(MarkAll);ok(a.marked.size()==1,"partial can be selected");
+        part(2);part(3);part(2);
+        ok(a.marked.empty()&&!a.checked(0),"new fragment is never silently added to a delete selection");
+        ok(a.display.size()==1&&a.selectedMessage==0&&a.get(Detail)==L"甲乙丙"&&
+           SendMessageW(ctl(Messages),LB_GETCOUNT,0,0)==1,"assembled selection and detail follow last segment");
+        ok(trayCalls==before+1&&notification==L"甲乙丙"&&a.newCount==1,"one complete SMS preview and badge");
+        click(Batch);click(Reply);
+        ok(a.composing&&a.get(Phone)==L"12345"&&a.get(Body).empty()&&!a.pending,"one reply composer");
+        a.set(Body,L"知道了");part(1);
+        ok(a.get(Body)==L"知道了"&&a.composing&&trayCalls==before+1,"late duplicate leaves reply draft unchanged");
+        answer=IDOK;auto count=dialogs;click(Send);auto submitted=a.pending.get();send(Send);
+        ok(a.pending&&a.pending.get()==submitted&&a.pending->kind==Task::Submit&&
+           a.pending->value==submit(L"12345",L"知道了")&&dialogs==count+1,"nested send cannot submit twice");
+        if(!a.pending)return;
+        a.finish(std::move(a.pending));click(Compose);click(Batch);click(MarkAll);
+        ok(a.marked.size()==1&&a.marked[0].size()==3,"one row retains all three PDU slots");
+        choose=2;answer=IDYES;click(RemoveSms);
+        ok(a.pending&&a.pending->kind==Task::DeleteSms&&a.pending->erase.size()==3,"delete exactly the joined slots");
+        if(!a.pending)return;
+        a.finish(std::move(a.pending));
+        part(2);a.flushSms(GetTickCount64()+12000);
+        duringDialog=[&]{part(1);};choose=2;answer=IDYES;click(RemoveSms);
+        ok(!a.pending&&a.display.size()==1&&a.display[0].received==2&&a.note.find(L"所选短信已变化")!=W::npos,
+           "a fragment arriving during confirmation invalidates permanent deletion");
+        part(3);
+        ok(trayCalls==before+2&&a.display.size()==1&&a.get(Detail)==L"甲乙丙","timeout warns once, late completion replaces the partial row");
+        a.forgetNotices();a.autoBody=false;
+        part(1);part(3);part(2);a.flushSms(GetTickCount64()+6000);
+        ok(trayCalls==before+3&&notification.find(L"甲")==W::npos&&!a.pending,"notification-only burst is private");
+        part(1);a.listening=false;a.flushSms(GetTickCount64()+6000);
+        ok(trayCalls==before+3&&!a.notices.genericDue,"listener pause suppresses deferred notice");
+    }
     void regressions(){
         page(Sms);
         click(Batch);
@@ -714,6 +819,9 @@ int main(int argc,char** argv){
             dpi=scale;Window window;window.navigation();
         }
         dpi=96;{Window window;window.regressions();}
+        Window::pcmRoute();
+        {Window window;window.interruptProbe();}
+        {Window window;window.longSms();}
         {Window window;window.connectionChanges();}
         {Window window;window.recoveryCases();}
         {Window window;window.keyboardAndTimers();}

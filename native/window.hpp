@@ -18,12 +18,14 @@
 constexpr int width=998,height=648,side=185;
 constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,wmQuit=WM_APP+5,wmIncoming=WM_APP+6,wmWatch=WM_APP+7,wmCall=WM_APP+8,wmAudioError=WM_APP+9,wmBench=WM_APP+10,wmRouteResult=WM_APP+11;
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
+constexpr UINT wmUsbTrial=WM_APP+12;
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
 enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop,
-        Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,Credits,SourceLinks,FirstBand=300};
+        Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,Credits,SourceLinks,
+        UsbTransport,TestUsb,TestReturn,FirstBand=300};
 inline bool picker(int id){
     switch(id){
-        case VoiceGain:case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
+        case UsbTransport:case VoiceGain:case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
         case Scope:case Repeats:case MessageStore:case TestIn:case TestOut:return true;
         default:return false;
     }
@@ -232,6 +234,9 @@ struct App{
     atomic<bool> listening{true};
     W watchLabel=L"正在连接",lastSms=L"尚未收到新短信";
     int newCount=0;
+    SmsNotices notices;
+    void flushSms(ULONGLONG now);
+    void forgetNotices(){KillTimer(window,10);notices.clear();}
     bool voiceToast=false;
     bool inboxQueued=false,quietRefresh=false,readDue=false,observeDue=false;
     int queuedCallAction=0,deferredButton=0;
@@ -241,6 +246,12 @@ struct App{
     Call currentCall,expectedAudio;
     AudioPorts ports;
     SoundTest sound;
+    unique_ptr<UsbTrial> usbTest;
+    UINT_PTR usbGeneration=0;
+    bool usbPage=false;
+    vector<UsbTestResult> usbResults;
+    void receiveUsbTest(UINT_PTR id);
+    bool soundBusy()const{return sound.active()||bool(usbTest);}
     bool testOpen=false;
     void testButtons();
     void testControls();
@@ -252,21 +263,22 @@ struct App{
     W selectedMic,selectedSpeaker;
     void applyDevices(AudioPorts next);
     void rememberDevice(int id);
-    bool probeAT=false;
+    bool probeAT=false,usbOnly=false;
+    bool useBridge()const{return hostAudio&&!probeAT&&!usbOnly;}
     VoiceRoute route;
     UINT_PTR callId=0;
     Call preparingCall,warmingCall;
     ULONGLONG warmUntil=0;
     void warmSound();
     W soundDetail=L"接通后显示上下行电平和播放进度";
-    W lastAudio;
+    W lastAudio,pcmStatus;
     void scheduleRoute(UINT delay=700);
     void resumeProbe(){
-        if(route.probeDue&&!route.running()&&!testing&&!sound.active()&&hostAudio&&currentCall.status<0)
+        if(route.probeDue&&!route.running()&&!testing&&!soundBusy()&&useBridge()&&currentCall.status<0)
             scheduleRoute(350);
     }
     bool audioReady()const{
-        return hostAudio&&ports.usb()&&route.available()&&!route.running()&&!route.scheduledStart&&selAudio();
+        return useBridge()&&ports.usb()&&route.available()&&!route.running()&&!route.scheduledStart&&selAudio();
     }
     bool selAudio()const{
         return chosen.count(Mic)&&chosen.at(Mic)>=0&&chosen.count(Speaker)&&chosen.at(Speaker)>=0&&
@@ -389,6 +401,8 @@ struct App{
         auto options=items[id];
         if(options.empty())return;
         int index=popup(id,options,sel(id));
+        if((id==Route||id==UsbTransport||id==Mic||id==Speaker)&&
+           (tab!=Voice||testOpen||!IsWindowEnabled(ctl.at(id))))return;
         // Re-selecting the same profile or inbox must not discard local edits.
         // The cell picker also lets the user pin the currently suggested row.
         if(index>=0&&items[id]==options&&(index!=sel(id)||id==PickCell)){

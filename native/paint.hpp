@@ -220,7 +220,7 @@ void App::paint(Canvas c){
         c.text(L"配置备份",239,355,398,33,16,ink,600);
         c.text(L"修改制式、APN、频段或小区前自动保存，不含短信。",239,392,484,30,13,muted);
         c.card(215,479,752,117);
-        c.text(L"DJI 4G   ·   2.7.0",239,495,400,35,16,ink,600);
+        c.text(L"DJI 4G   ·   2.8.0",239,495,400,35,16,ink,600);
         c.text(L"Windows x64   ·   退出后停止托盘常驻",239,533,380,26,13,muted);
     }
     c.text(guide?L"可随时在「设备概览」重新打开使用引导。":note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);

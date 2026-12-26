@@ -20,15 +20,15 @@ void App::guideControls(){
     set(GuideUsb,configuring()?L"配置中…":driver?L"配置这台电脑":L"重新检测");
     bool ok=!quitting&&!testing&&!configuring()&&currentCall.status<0&&!bridge;
     enabled(GuideUsb,ok&&(!busy||quietRefresh)&&!route.running());
-    visible(GuideTools,here&&hostAudio&&pc.voice()&&route.missingPackages()&&!route.running());
+    visible(GuideTools,here&&useBridge()&&pc.voice()&&route.missingPackages()&&!route.running());
     enabled(GuideTools,ok&&!route.scheduledStart);
     set(GuidePhone,route.preparing()?(route.download.cancelled()?L"正在取消…":L"取消下载"):
-        route.running()||route.scheduledStart||route.enableOnceReady?L"处理中…":!hostAudio?L"打开电话":
+        route.running()||route.scheduledStart||route.enableOnceReady?L"处理中…":!useBridge()?L"打开电话":
         !pc.voice()||!ports.usb()?L"重新检测":route.missingPackages()?(route.setupError()?L"重新启用通话":L"一键启用通话"):
         !selAudio()?L"选择音频设备":route.canEnable()?L"开启自动连接":
         route.available()?L"打开电话":L"重新检测");
     enabled(GuidePhone,route.preparing()?!route.download.cancelled():
-        ok&&!route.running()&&!route.scheduledStart&&!route.enableOnceReady&&pc.voice());
+        ok&&!route.running()&&!route.scheduledStart&&!route.enableOnceReady&&(!useBridge()||pc.voice()));
     enabled(GuideTest,ok&&!route.preparing()&&!route.enableOnceReady);
     enabled(GuideDone,!configuring());
 }
@@ -69,9 +69,12 @@ void App::guidePage(Canvas c){
     step(2,243,143,L"启用通话",ready,ready?L"语音已就绪":route.preparing()?L"正在准备":L"可选");
     W line=route.detail(),tip=L"仅在需要打电话时配置，不影响短信和网络管理。";
     if(status!=S::Ready)line=L"连接模块后可检查 USB 声卡和 ADB 授权。";
-    else if(!pc.debug6){line=L"未检测到模块的 ADB 接口。";tip=L"通话需要已启用并授权的接口，本程序不会更改 USB 组合。";}
+    else if(!useBridge()){
+        line=hostAudio?L"已选择直接连接模块声卡，不会自动启动语音桥。":L"已选择外部应用接管音频。";
+        tip=L"可在「电话 → 高级设置」切回推荐的语音桥方式。";
+    }
+    else if(!pc.debug6){line=L"未检测到模块的 ADB 接口。";tip=L"自动语音桥需要已启用并授权的接口，本程序不会更改 USB 组合。";}
     else if(!pc.adbDriver){line=L"语音接口缺少驱动。";tip=L"请在 Windows 更新中检查可选驱动，然后重新检测。";}
-    else if(!hostAudio)line=L"已由外部应用接管，可在电话的高级设置中切回 USB。";
     else if(!ports.usb())line=L"未识别模块的 USB 声卡，请检查连接。";
     else if(route.preparing()){
         line=route.download.text();
@@ -100,13 +103,14 @@ void App::guidePage(Canvas c){
 void App::adoptLayout(pcsetup::Layout next){
     if(next.matches(pc))return;
     pc=std::move(next);
+    if(testOpen)leaveTest();
     route.cancelSetup();
     KillTimer(window,6);route.scheduledStart=false;route.state=-1;route.checked=0;warmUntil=0;
     route.retries=0;route.probeDue=true;
     ++deviceEpoch;SetEvent(kick.h);refreshDevice=pc.state()==pcsetup::State::Ready;
     ++callId;resetAttachment();releaseSound(false);micMuted=false;wantAudio=false;
     queuedCallAction=0;currentCall={};audioDeadline=0;deferredButton=0;inboxQueued=false;
-    pausePlan();lastAudio.clear();lastSms=L"尚未收到新短信";
+    pausePlan();forgetNotices();lastAudio.clear();pcmStatus.clear();lastSms=L"尚未收到新短信";
     s={};rates={};history.clear();positions.clear();
     sms.clear();display.clear();batch=false;marked.clear();loaded=false;newCount=0;capacity.clear();
     if(initialized){
@@ -178,9 +182,9 @@ void App::guideAction(int id){
     }
     if(route.running())return;
     if(id==GuidePhone){
+        if(!useBridge()){page(Voice);return;}
         if(!pc.voice()||route.scheduledStart||route.enableOnceReady)return;
-        if(!hostAudio)page(Voice);
-        else if(!ports.usb()){findDevices();scheduleRoute(100);guideControls();redraw();}
+        if(!ports.usb()){findDevices();scheduleRoute(100);guideControls();redraw();}
         else if(route.missingPackages())prepareVoice();
         else if(!selAudio()){page(Voice);testCommand(DeviceTests,0);}
         else if(route.canEnable())setVoiceAuto(true);

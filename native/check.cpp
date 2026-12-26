@@ -105,12 +105,13 @@ int main(){
             "+CMGL: 2,0,,10","000005912143F500006221528102030005E8329BFD06",
             "+CMGL: 3,0,,26","004005912143F50000622152810203000B050003010201D065361B",
             "+CMGL: 4,1,,5","0005"});
-        ensure(box.size()==4&&box[0].body==L"你好"&&box[1].body==L"hello"&&box[2].body==L"[1/2] hell"&&box[3].invalid,L"SMS");
+        ensure(box.size()==4&&box[0].body==L"你好"&&box[1].body==L"hello"&&box[2].body==L"hell"&&box[2].fragment()&&box[3].invalid,L"SMS");
         ensure(!validAPN("x\rAT")&&!validAPN("ims")&&apnCmd({"1","IPV4V6","abc"},"abc.net")=="AT+CGDCONT=1,\"IPV4V6\",\"abc.net\"",L"APN");
         Message p1=decode("004005912143F50008622152810203000A0500030102014F60597D");
         Message p2=decode("004005912143F50008622152810203000A0500030102024E16754C");
         auto joined=assemble({p2,p1});
-        ensure(joined.size()==1&&joined[0].body==L"你好世界"&&assemble({p1,p1,p2}).size()==3,L"multipart");
+        ensure(joined.size()==1&&joined[0].body==L"你好世界"&&assemble({p1,p1,p2}).size()==1,L"multipart");
+        checkSmsNotices();
         ensure(calls({"+CLCC: 1,1,0,1,0","+CLCC: 2,1,0,1,0"}).status==-1,L"ignore data sessions");
         ensure(calls({"+CLCC: 1,1,0,1,0","+CLCC: 3,1,4,0,0,\"12345\""}).ringing(),L"ring");
         ensure(dialCommand(L"+12345")=="ATD+12345;",L"dial format");
