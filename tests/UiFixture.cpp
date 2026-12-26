@@ -4,6 +4,19 @@
 #undef wWinMain
 static LRESULT CALLBACK fixture(HWND h,UINT m,WPARAM w,LPARAM l){
     if(m==WM_CREATE)return 0;
+    if(m==WM_APP+74){
+        auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
+        if(a.callPanel)ShowWindow(a.callPanel,SW_HIDE);
+        a.bookOK=false;
+        a.callState({w%3==1?0:4,w%3==2?L"":L"12345",true});
+        if(!a.callPanel)return 0;
+        if(w%3==1&&GetTickCount64()>83000)a.connectedAt=GetTickCount64()-83000;
+        a.panelDark=w>=3;a.panelContrast=false;
+        RedrawWindow(a.callPanel,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+        SetWindowPos(a.callPanel,nullptr,-6400,-6400,0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER);
+        ShowWindow(a.callPanel,SW_SHOWNOACTIVATE);UpdateWindow(a.callPanel);
+        return LRESULT(a.callPanel);
+    }
     if(m==WM_APP+71){
         auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
         if(!a.testOpen)return 0;

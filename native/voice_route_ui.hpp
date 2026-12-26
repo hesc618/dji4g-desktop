@@ -7,7 +7,7 @@ void App::prepareVoice(){
         route.cancelSetup();voiceControls();guideControls();redraw();return;
     }
     if(!route.live||route.running()||route.scheduledStart||modal||testing||quitting||configuring()||
-       currentCall.status>=0||soundBusy()||bridge||!useBridge()||!pc.voice()||!ports.usb()||!route.missingPackages())return;
+       currentCall.status>=0||soundBusy()||bridge||!pc.voice()||!ports.usb()||!route.missingPackages())return;
     // Only a direct click reaches Prepare. Probes, call actions, hotplug and
     // automatic starts never fetch missing files or grant a new opt-in.
     route.retries=0;route.probeDue=false;
@@ -25,14 +25,14 @@ void App::finishVoiceSetup(int status,const pcsetup::Layout& current){
         return;
     }
     if(status==11){note=L"组件已就绪，请检查此电脑的模块 ADB 授权";return;}
-    if((status==10||status==0)&&currentCall.status<0&&useBridge()&&!testing&&!soundBusy()&&
+    if((status==10||status==0)&&currentCall.status<0&&!testing&&!soundBusy()&&
        !quitting&&!configuring()&&!route.automatic){
         try{setVoiceAuto(true,false);}catch(const W& error){note=error;}
     }
 }
 
 void App::scheduleRoute(UINT delay){
-    if(!useBridge()||!route.live||quitting||route.scheduledStart)return;
+    if(!route.live||quitting||route.scheduledStart)return;
     if(!route.mayProbe()){route.probeDue=false;return;}
     if(route.running()||currentCall.status>=0||testing||soundBusy()){
         route.probeDue=true;return;
@@ -44,7 +44,7 @@ void App::scheduleRoute(UINT delay){
     }
 }
 bool App::runRoute(RouteOp op){
-    if(!useBridge()||!route.live||route.running()||quitting||configuring())return false;
+    if(!route.live||route.running()||quitting||configuring())return false;
     if(op==RouteOp::Probe&&!route.mayProbe())return false;
     KillTimer(window,6);route.scheduledStart=false;
     if(op!=RouteOp::Import&&op!=RouteOp::Tools){
@@ -71,7 +71,7 @@ bool App::runRoute(RouteOp op){
 }
 void App::routeTimer(){
     KillTimer(window,6);
-    if(quitting||!useBridge()||!route.live||!route.mayProbe()){route.scheduledStart=false;return;}
+    if(quitting||!route.live||!route.mayProbe()){route.scheduledStart=false;return;}
     bool start=route.scheduledStart&&route.needStart();
     route.scheduledStart=false;
     if(currentCall.status>=0||bridge||route.running()||soundBusy()||testing){
@@ -98,18 +98,18 @@ void App::routeDone(RouteOp op,int result){
     if((op==RouteOp::Tools||op==RouteOp::Import)&&result==16)route.inspectOnce=true;
     if(initialized&&!bridge&&!testOpen&&!soundBusy())findDevices();
     if(op==RouteOp::Prepare){
-        if(result!=16||currentCall.status>=0||!useBridge()||testing)route.enableOnceReady=false;
+        if(result!=16||currentCall.status>=0||testing)route.enableOnceReady=false;
         if(result!=16)route.probeDue=false;
         note=result==16?L"通话组件已校验":route.detail();
     }
     if(op==RouteOp::Probe&&route.enableOnceReady)finishVoiceSetup(result,pcsetup::inspect());
-    if(route.attaching&&currentCall.status==0&&useBridge()&&sameParty(preparingCall,currentCall)){
+    if(route.attaching&&currentCall.status==0&&sameParty(preparingCall,currentCall)){
         // A late idle probe or import finishing during a call cannot authorize a mic.
         if(op!=RouteOp::Renew&&op!=RouteOp::Start&&route.automatic&&
            runRoute(RouteOp::Renew))return;
         route.recheck=true;
-        soundInfo=route.available()?L"通道已就绪，正在确认通话":L"语音桥未确认，尝试现有 USB 音频";
-    }else if(currentCall.status<0&&!bridge&&useBridge()){
+        soundInfo=route.available()?L"通道已就绪，正在确认通话":L"语音桥未就绪，请在电话页检查";
+    }else if(currentCall.status<0&&!bridge){
         if(op==RouteOp::Probe&&route.needStart()){
             route.scheduledStart=true;
             NOTIFYICONDATAW data=tray;data.uFlags=NIF_INFO;data.dwInfoFlags=NIIF_INFO;
@@ -146,16 +146,20 @@ void App::routeAction(int id){
         voiceAdvanced=!voiceAdvanced;
         voiceControls();redraw();return;
     }
-    if(!voiceAdvanced||testing||(!useBridge()&&id!=VoiceInspect&&id!=VoiceGain))return;
-    if(id==VoiceInspect){
-        W info=get(Route)+L"\n"+(useBridge()?route.detail():L"不启停模块语音桥，已运行的会话可能仍在传音")+
+    if(!voiceAdvanced||testing)return;
+    if(id==RingEnabled){
+        DWORD value=!ringEnabled;
+        ensure(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"RingEnabled",REG_DWORD,&value,sizeof value)==ERROR_SUCCESS,
+               L"无法保存铃声偏好");
+        ringEnabled=value!=0;
+        note=ringEnabled?L"来电时通过选定的扬声器响铃":L"已关闭来电铃声，悬浮窗仍会显示";
+        updateRinger();voiceControls();redraw();
+    }else if(id==VoiceInspect){
+        W info=L"语音桥  "+route.label()+L"\n"+route.detail()+
             L"\n\n上行  电脑麦克风 → 模块播放端点 → 对端\n下行  对端 → 模块录音端点 → 电脑扬声器\n"+
-            L"USB 传输  "+get(UsbTransport)+L"   ·   8 kHz / 16 位 / 单声道\n"+soundInfo+L"\n"+soundDetail;
-        if(ports.usb()&&!ports.usbInName.empty()){
-            info+=L"\n\nWindows 录音设备  "+ports.usbInName+L"\nWindows 播放设备  "+ports.usbOutName+
-                L"\n要让其他程序同时接收对方声音，请选 WASAPI 共享。";
-        }
-        if(currentCall.status==0&&!pcmStatus.empty())info+=L"\n"+pcmStatus;
+            L"自动选择 USB 传输   ·   8 kHz / 16 位 / 单声道\n"+soundInfo+L"\n"+soundDetail;
+        if(ports.usb()&&!ports.usbInName.empty())
+            info+=L"\n\nWindows 录音设备  "+ports.usbInName+L"\nWindows 播放设备  "+ports.usbOutName;
         if(bridge)info+=L"\n\n当前音频连接\n"+voiceReport(*bridge);
         else if(!lastAudio.empty())info+=L"\n\n"+lastAudio;
         info+=L"\n\n帧数反映数据传输。声卡收发正常时，模块语音路由未建立也可能静音。";
@@ -179,7 +183,6 @@ void App::routeAction(int id){
             modal=false;
             if(use==IDOK&&currentCall.status<0&&!testing)runRoute(RouteOp::Renew);
         }
-        if(id==VoiceImport)runRoute(RouteOp::Import);
         if(id==VoiceStop){
             setVoiceAuto(false);
             runRoute(RouteOp::Stop);
@@ -188,7 +191,7 @@ void App::routeAction(int id){
 }
 
 bool App::acceptAudioJob(const Job& j)const{
-    return j.callId==callId&&currentCall.status==0&&sameParty(j.targetCall,currentCall)&&hostAudio;
+    return j.callId==callId&&currentCall.status==0&&sameParty(j.targetCall,currentCall);
 }
 void App::resetAttachment(){
     route.attaching=false;route.recheck=false;preparingCall={};
@@ -197,15 +200,14 @@ void App::warmSound(){
     // Preparing the modem in parallel with ATD/ATA does not open the host
     // mic or render devices. Never schedule a delayed dial or answer here.
     warmUntil=0;
-    if(!route.live||!route.automatic||!useBridge()||route.running())return;
+    if(!route.live||!route.automatic||route.running())return;
     if(runRoute(RouteOp::Renew)){
         warmingCall=expectedAudio;
         warmUntil=GetTickCount64()+90000;
     }
 }
 void App::connectSound(bool prepared){
-    if(bridge||!hostAudio||currentCall.status!=0)return;
-    if(!useBridge()){resetAttachment();warmUntil=0;beginSound();return;}
+    if(bridge||currentCall.status!=0)return;
     bool warm=warmUntil>GetTickCount64()&&sameParty(warmingCall,currentCall)&&!route.running()&&route.available();
     warmUntil=0;
     if(!prepared&&!warm&&route.live&&route.automatic&&!route.picking()){
@@ -215,6 +217,11 @@ void App::connectSound(bool prepared){
         if(route.running()||runRoute(RouteOp::Renew))return;
     }
     resetAttachment();
+    if(!route.available()){
+        soundInfo=L"语音桥未就绪，未打开麦克风";
+        soundDetail=L"检查语音桥后，点击「接入音频」重试";
+        return;
+    }
     beginSound();
 }
 inline W voiceLevel(unsigned n){
@@ -228,8 +235,8 @@ inline W voiceReport(const VoiceBridge& b){
             L" 帧，队列满丢弃 "+to_wstring(p.dropped.load())+L" 帧";
     };
     if(!b.path)return L"音频尚未启动";
-    return L"模块  "+usbModeName(b.path)+L"    电脑  "+(b.sharedHost?L"WASAPI 共享":L"WinMM")+
-        L"\n上行  "+line(b.up,b.path!=UsbWinMM)+L"\n下行  "+line(b.down,b.sharedHost)+
+    return L"模块  "+usbModeName(b.path)+L"    电脑  WinMM"+
+        L"\n上行  "+line(b.up,b.path!=UsbWinMM)+L"\n下行  "+line(b.down,false)+
         (b.path==UsbWinMM?W{}:L"\n设备报告下行不连续 "+to_wstring(b.rxGaps.load())+
             L" 次，上行补静音 "+to_wstring(b.txUnderruns.load())+L" 次");
 }
@@ -237,18 +244,17 @@ void App::releaseSound(bool remember){
     if(!bridge)return;
     if(remember){
         lastAudio=L"最近一次音频连接\n"+voiceReport(*bridge);
-        if(!pcmStatus.empty())lastAudio+=L"\n"+pcmStatus;
         auto& d=bridge->down;
         soundInfo=L"上次  ·  上行 "+voiceLevel(bridge->up.maximum)+L"    下行 "+voiceLevel(d.maximum);
         soundDetail=!d.frames?L"模块没有送来下行帧":!d.signal?L"模块下行接近静音 · 检查语音路由":
-            !d.completed?L"扬声器尚未完成播放":W(bridge->sharedHost?L"下行有信号 · 已送播 ":L"下行有信号 · 扬声器完成 ")+to_wstring(d.completed.load())+L" 帧";
+            !d.completed?L"扬声器尚未完成播放":L"下行有信号 · 扬声器完成 "+to_wstring(d.completed.load())+L" 帧";
     }
     bridge.reset();
 }
 void App::retrySound(int reason){
     if(!bridge)return;
     if(reason==3&&!bridge->down.digitalSilence())return;
-    bool retry=route.live&&route.automatic&&!route.retried&&currentCall.status==0&&useBridge()&&
+    bool retry=route.live&&route.automatic&&!route.retried&&currentCall.status==0&&
                route.state!=20&&(reason==2||reason==3||reason==6);
     if(retry){
         route.retried=true;
@@ -266,7 +272,7 @@ void App::retrySound(int reason){
         soundInfo=reason==1?L"上行停止，请检查麦克风并重新接入":reason==2?L"下行停止，请检查模块语音桥并重新接入":
             reason==4?L"扬声器无响应，请选择其他输出设备":reason==5?L"无法打开采集设备，请检查麦克风权限":
             reason==6?L"上行播放停止，请检查模块声卡":reason==7?L"设备已变化，请重新检测":
-            reason==8?L"此传输方式不可用，请切换自动模式":L"音频通路已中断，请检查声卡";
+            L"音频通路已中断，请检查声卡";
     }
     if(initialized){voiceControls();redraw();}
 }

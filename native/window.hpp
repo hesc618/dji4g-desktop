@@ -20,18 +20,18 @@ constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,w
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
 constexpr UINT wmUsbTrial=WM_APP+12;
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
-enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop,
+enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,AudioCheck=155,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceStop=281,
         Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,Credits,SourceLinks,
-        UsbTransport,TestUsb,TestReturn,FirstBand=300};
+        RingEnabled,TestUsb,TestReturn,FirstBand=300};
 inline bool picker(int id){
     switch(id){
-        case UsbTransport:case VoiceGain:case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
+        case VoiceGain:case Mode:case Cid:case PickCell:case Mic:case Speaker:
         case Scope:case Repeats:case MessageStore:case TestIn:case TestOut:return true;
         default:return false;
     }
 }
 inline bool hasMenu(int id){return picker(id)||id==RemoveSms||id==GuideTools;}
-enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,ResumePlan,ClearRecord,DialCall,AnswerCall,DropCall,Tone,CallCheck,UseAudio};
+enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,ResumePlan,ClearRecord,DialCall,AnswerCall,DropCall,Tone,UseAudio};
 struct Job{
     Task kind=Task::Read;
     UINT_PTR deviceEpoch=0;
@@ -169,6 +169,27 @@ struct Rates {
         }
     }
 };
+// Window messages carry only a ticket. The client owns each result until
+// the UI takes it once, posting fails, or shutdown discards pending results.
+template<class T,UINT code> struct Results {
+    mutex guard;
+    UINT_PTR sequence=0;
+    map<LPARAM,unique_ptr<T>> items;
+    LPARAM keep(unique_ptr<T> value){
+        lock_guard<mutex> lock(guard);
+        auto key=LPARAM(++sequence);
+        items.emplace(key,std::move(value));return key;
+    }
+    unique_ptr<T> take(LPARAM key){
+        lock_guard<mutex> lock(guard);
+        auto node=items.extract(key);
+        return node.empty()?nullptr:std::move(node.mapped());
+    }
+    void post(HWND h,WPARAM epoch,unique_ptr<T> value){
+        auto key=keep(std::move(value));
+        if(!PostMessageW(h,code,epoch,key))take(key);
+    }
+};
 struct App{
     HWND window=nullptr;
     NOTIFYICONDATAW tray{};
@@ -231,6 +252,10 @@ struct App{
     Handle stop,kick;
     mutex gate;
     unique_ptr<Job> pending;
+    Results<Job,wmDone> replies;
+    Results<Message,wmIncoming> arrivals;
+    Results<Call,wmCall> callsIn;
+    Results<opt::Update,wmBench> measurements;
     atomic<bool> listening{true};
     W watchLabel=L"正在连接",lastSms=L"尚未收到新短信";
     int newCount=0;
@@ -263,22 +288,34 @@ struct App{
     W selectedMic,selectedSpeaker;
     void applyDevices(AudioPorts next);
     void rememberDevice(int id);
-    bool probeAT=false,usbOnly=false;
-    bool useBridge()const{return hostAudio&&!probeAT&&!usbOnly;}
     VoiceRoute route;
     UINT_PTR callId=0;
     Call preparingCall,warmingCall;
     ULONGLONG warmUntil=0;
     void warmSound();
     W soundDetail=L"接通后显示上下行电平和播放进度";
-    W lastAudio,pcmStatus;
+    W lastAudio;
+    HWND callPanel=nullptr;
+    CallRing ringer;
+    ULONGLONG connectedAt=0;
+    bool ringEnabled=true;
+    bool callActing=false,ringAcknowledged=false;
+    W panelName,panelNumber;
+    bool panelDark=false,panelContrast=false,longClock=false;
+    int panelWidth=0,peerWidth=0,clockWidth=0;
+    void syncPanel(bool restart=false);
+    void closePanel();
+    void panelCommand(int id);
+    void panelButtons();
+    void drawPanel(HDC dc);
+    void updateRinger();
     void scheduleRoute(UINT delay=700);
     void resumeProbe(){
-        if(route.probeDue&&!route.running()&&!testing&&!soundBusy()&&useBridge()&&currentCall.status<0)
+        if(route.probeDue&&!route.running()&&!testing&&!soundBusy()&&currentCall.status<0)
             scheduleRoute(350);
     }
     bool audioReady()const{
-        return useBridge()&&ports.usb()&&route.available()&&!route.running()&&!route.scheduledStart&&selAudio();
+        return ports.usb()&&route.available()&&!route.running()&&!route.scheduledStart&&selAudio();
     }
     bool selAudio()const{
         return chosen.count(Mic)&&chosen.at(Mic)>=0&&chosen.count(Speaker)&&chosen.at(Speaker)>=0&&
@@ -302,7 +339,7 @@ struct App{
     UINT_PTR audioGeneration=0;
     void voiceMeter();
     bool wasIncoming=false,answered=false;
-    bool hostAudio=true,micMuted=false,wantAudio=false;
+    bool micMuted=false,wantAudio=false;
     ULONGLONG audioDeadline=0;
     unique_ptr<VoiceBridge> bridge;
     W soundInfo=L"通话接通后才打开音频设备";
@@ -358,7 +395,7 @@ struct App{
     void halt(){
         if(worker.joinable()){SetEvent(stop.h);worker.join();}
     }
-    ~App(){halt();}
+    ~App(){closePanel();halt();}
     void redraw(){InvalidateRect(window,nullptr,FALSE);}
     void enabled(int id,bool on){auto h=ctl.at(id);if(!!IsWindowEnabled(h)!=on)EnableWindow(h,on);}
     void visible(int id,bool on){
@@ -401,7 +438,7 @@ struct App{
         auto options=items[id];
         if(options.empty())return;
         int index=popup(id,options,sel(id));
-        if((id==Route||id==UsbTransport||id==Mic||id==Speaker)&&
+        if((id==Mic||id==Speaker)&&
            (tab!=Voice||testOpen||!IsWindowEnabled(ctl.at(id))))return;
         // Re-selecting the same profile or inbox must not discard local edits.
         // The cell picker also lets the user pin the currently suggested row.
@@ -426,7 +463,7 @@ struct App{
             {People,L"通讯录"},{Options,L"偏好设置"}};
         int y=116;
         for(auto [id,label]:pages){button(id,label,14,y,157,44);y+=51;}
-        voiceButtons();testButtons();optimizerInit();peopleInit();guideInit();
+        testButtons();voiceButtons();optimizerInit();peopleInit();guideInit();
         button(Refresh,L"刷新",871,31,94);
         button(Export,L"导出快照",746,31,113);
         button(LoadRead,L"仅已读",234,159,134,33);

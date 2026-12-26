@@ -2,11 +2,13 @@
 #include "model.hpp"
 #include "usb_audio.hpp"
 #include <atomic>
+#include <cmath>
 #include <thread>
 struct Call {
     int status=-1;
     W number;
     bool inbound=false;
+    int slot=-1; // CLCC call index, when supplied by the modem
     bool ringing()const{return status==4||status==5;}
     W label()const{
         static const W labels[]={L"通话中",L"已保持",L"拨号中",L"等待接听",L"来电",L"呼叫等待"};
@@ -21,7 +23,8 @@ inline Call calls(const Lines& lines){
         if(f.size()<5||f[3]!="0")continue; // type 1 is a data call on this firmware
         int st=number(f[2],5);
         if(st<0)continue;
-        if(result.status<0||st==0||st==4)result={st,f.size()>5?wide(plain(f[5])):L"",f[1]=="1"};
+        if(result.status<0||st==0||st==4)
+            result={st,f.size()>5?wide(plain(f[5])):L"",f[1]=="1",number(f[0],255)};
     }
     return result;
 }
@@ -71,6 +74,45 @@ struct AudioPorts{
         names(micNames,micIds,mic);names(playNames,playIds,play);
     }
     bool usb()const{return source>=0&&sink>=0;}
+};
+// A short, non-musical double ring. The audio driver repeats one buffer.
+// There is no worker, timer, file, microphone or idle audio handle.
+struct CallRing {
+    HWAVEOUT output=nullptr;
+    WAVEHDR header{};
+    vector<short> samples;
+    CallRing()=default;
+    CallRing(const CallRing&)=delete;
+    bool active()const{return output!=nullptr;}
+    void stop(){
+        if(!output)return;
+        waveOutReset(output);
+        if(header.dwFlags&WHDR_PREPARED)waveOutUnprepareHeader(output,&header,sizeof header);
+        waveOutClose(output);output=nullptr;header={};
+        vector<short>().swap(samples);
+    }
+    bool start(int speaker){
+        if(active())return true;
+        if(speaker<0)return false;
+        auto fmt=pcm();
+        if(waveOutOpen(&output,speaker,&fmt,0,0,CALLBACK_NULL)){output=nullptr;return false;}
+        try{samples.assign(24000,0);}catch(...){stop();return false;}
+        constexpr int length=2720,fade=160;
+        for(int i=0;i<length;++i){
+            const double time=6.283185307179586*i/8000;
+            const double envelope=double(min({i,length-i-1,fade}))/fade;
+            auto value=short(3100*envelope*(sin(455*time)+sin(635*time)));
+            samples[i]=samples[4240+i]=value;
+        }
+        header.lpData=reinterpret_cast<char*>(samples.data());
+        header.dwBufferLength=DWORD(samples.size()*sizeof(short));
+        if(waveOutPrepareHeader(output,&header,sizeof header)){stop();return false;}
+        header.dwFlags|=WHDR_BEGINLOOP|WHDR_ENDLOOP;
+        header.dwLoops=MAXDWORD;
+        if(waveOutWrite(output,&header,sizeof header)){stop();return false;}
+        return true;
+    }
+    ~CallRing(){stop();}
 };
 struct AudioPipe {
     struct Block{WAVEHDR header{};char pcm[320]{};};
@@ -241,86 +283,50 @@ struct VoiceBridge{
     atomic<bool> mute{false};
     atomic<unsigned> gain{1};
     atomic<int> path{UsbAuto};
-    atomic<bool> sharedHost{false};
     atomic<unsigned> rxGaps{0},txUnderruns{0};
     thread io;
-    void begin(const AudioPorts& ports,int mic,int speaker,HWND window,UINT failed,UINT_PTR generation,int policy=UsbAuto){
+    void begin(const AudioPorts& ports,int mic,int speaker,HWND window,UINT failed,UINT_PTR generation){
         ensure(ports.usb()&&find(ports.mic.begin(),ports.mic.end(),mic)!=ports.mic.end()&&
                find(ports.play.begin(),ports.play.end(),speaker)!=ports.play.end()&&
                mic!=ports.source&&speaker!=ports.sink,L"请选择独立的电脑麦克风和扬声器");
-        ensure(policy>=UsbAuto&&policy<=UsbWinMM,L"请选择 USB 音频传输方式");
         cancel.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
         ensure(cancel.h!=nullptr,L"无法创建音频事件");
-        io=thread([this,ports,mic,speaker,window,failed,generation,policy]{
+        io=thread([this,ports,mic,speaker,window,failed,generation]{
             VoiceApartment apartment;
             try{
                 AudioPorts current;current.find();
                 if(!ports.same(current)){PostMessageW(window,failed,generation,7);return;}
-                unique_ptr<UsbDuplex> usb,local;
-                if(SUCCEEDED(apartment.hr)&&policy!=UsbWinMM){
+                unique_ptr<UsbDuplex> usb;
+                if(SUCCEEDED(apartment.hr)){
                     for(int attempt:{UsbExclusive,UsbShared}){
-                        if(policy!=UsbAuto&&policy!=attempt)continue;
                         if(WaitForSingleObject(cancel.h,0)==WAIT_OBJECT_0)return;
                         usb=make_unique<UsbDuplex>();
                         if(usb->open(ports.source,ports.sink,attempt==UsbShared))break;
                         usb.reset();
                     }
                 }
-                if(!usb&&policy!=UsbAuto&&policy!=UsbWinMM){PostMessageW(window,failed,generation,8);return;}
                 if(WaitForSingleObject(cancel.h,0)==WAIT_OBJECT_0)return;
-                if(usb&&usb->shared){
-                    local=make_unique<UsbDuplex>();
-                    if(!local->open(mic,speaker,true))local.reset();
-                }
-                if(!local){
-                    down.openOutput(speaker);
-                    if(!usb){down.openInput(ports.source);up.openOutput(ports.sink);}
-                    up.openInput(mic);
-                }
-                sharedHost=bool(local);
+                down.openOutput(speaker);
+                if(!usb){down.openInput(ports.source);up.openOutput(ports.sink);}
+                up.openInput(mic);
                 path=usb?(usb->shared?UsbShared:UsbExclusive):UsbWinMM;
-                auto result=process(usb.get(),local.get(),window,failed,generation);
+                auto result=process(usb.get(),window,failed,generation);
                 if(result>=0)PostMessageW(window,failed,generation,result);
             }catch(const W&){
                 PostMessageW(window,failed,generation,!down.out?4:!up.in?5:0);
             }catch(...){PostMessageW(window,failed,generation,0);}
         });
     }
-    // The two hardware clocks are independent. Transfer 20 ms at a time,
-    // dropping the oldest samples on overflow and rendering silence on underrun.
-    static void transfer(PcmFifo& src,PcmFifo& dst,AudioPipe& meter,bool muted,unsigned volume){
-        // A shared endpoint can produce half-packets. Silence a partial capture
-        // too, so that unmuting cannot forward samples acquired while muted.
-        if(muted){dst.clear();src.data.fill(0);}
-        while(src.used>=PcmFifo::packet){
-            char block[PcmFifo::packet*2];
-            src.pop(block,PcmFifo::packet);
-            meter.measure(block,sizeof block);
-            AudioPipe::amplify(block,sizeof block,volume);
-            dst.push(block,PcmFifo::packet);
-        }
-        meter.dropped=dst.drops/PcmFifo::packet;
-    }
-    int process(UsbDuplex* usb,UsbDuplex* local,HWND notify,UINT notice,UINT_PTR token){
+    int process(UsbDuplex* usb,HWND notify,UINT notice,UINT_PTR token){
         AudioProgress input{0,GetTickCount64()},output=input,render=input,modem=input;
-        HANDLE events[]={cancel.h,local?local->rx.tick.h:up.ready.h,usb?usb->rx.tick.h:down.ready.h,
-                         usb?usb->tx.tick.h:nullptr,local?local->tx.tick.h:nullptr};
-        DWORD count=local?5:usb?4:3;
+        HANDLE events[]={cancel.h,up.ready.h,usb?usb->rx.tick.h:down.ready.h,usb?usb->tx.tick.h:nullptr};
+        DWORD count=usb?4:3;
         bool reported=false;
         while(true){
             auto r=WaitForMultipleObjects(count,events,FALSE,4000);
             if(r==WAIT_OBJECT_0)return -1;
             if(r>=WAIT_OBJECT_0+count)return 0;
-            if(local){
-                if(r==WAIT_OBJECT_0+1){
-                    if(!local->receive())return 1;
-                    transfer(local->downlink,usb->uplink,up,mute,1);
-                }
-                if(r==WAIT_OBJECT_0+4){
-                    if(!local->transmit(false))return 4;
-                    down.completed=local->writtenSamples/160;
-                }
-            }else if(!up.pump(mute,usb?&usb->uplink:nullptr))return 1;
+            if(r==WAIT_OBJECT_0+1&&!up.pump(mute,usb?&usb->uplink:nullptr))return 1;
             if(usb){
                 if(r==WAIT_OBJECT_0+3){
                     if(!usb->transmit(mute))return 6;
@@ -330,15 +336,14 @@ struct VoiceBridge{
                 if(r==WAIT_OBJECT_0+2){
                     if(!usb->receive())return 2;
                     rxGaps=usb->discontinuities;
-                    if(local)transfer(usb->downlink,local->uplink,down,false,gain);
-                    else while(usb->downlink.used>=PcmFifo::packet){
+                    while(usb->downlink.used>=PcmFifo::packet){
                         char buffer[PcmFifo::packet*2];
                         usb->downlink.pop(buffer,PcmFifo::packet);
                         down.measure(buffer,sizeof buffer);
                         if(!down.play(buffer,gain))return 4;
                     }
                 }
-            }else if(!down.pump(false,nullptr,gain))return 2;
+            }else if(r==WAIT_OBJECT_0+2&&!down.pump(false,nullptr,gain))return 2;
             auto now=GetTickCount64();
             if(!input.advancing(up.frames.load(),now))return 1;
             if(!output.advancing(down.frames.load(),now))return 2;

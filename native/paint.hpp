@@ -31,7 +31,7 @@ void App::drawButton(const DRAWITEMSTRUCT& d){
     bool menu=id<=Options||id==Air||id==Diagnostics||id==Voice||id==Optimize||id==People,active=id==tab,disabled=d.itemState&ODS_DISABLED,down=d.itemState&ODS_SELECTED;
     bool primary=id==GuideDone||(id==GuideUsb&&pc.state()==pcsetup::State::NeedsDriver)||
         ((id==GuidePhone||id==VoiceGuide)&&!route.preparing()&&route.missingPackages())||
-        (id==VoiceAuto&&route.automatic)||(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
+        (id==RingEnabled&&ringEnabled)||(id==VoiceAuto&&route.automatic)||(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
     int w=MulDiv(d.rcItem.right,96,dpi),h=MulDiv(d.rcItem.bottom,96,dpi);
     Canvas c{d.hDC};
     c.box(d.rcItem,menu?nav:id<=Export||id==Guide||id==GuideDone?bg:white);
@@ -220,7 +220,7 @@ void App::paint(Canvas c){
         c.text(L"配置备份",239,355,398,33,16,ink,600);
         c.text(L"修改制式、APN、频段或小区前自动保存，不含短信。",239,392,484,30,13,muted);
         c.card(215,479,752,117);
-        c.text(L"DJI 4G   ·   2.8.0",239,495,400,35,16,ink,600);
+        c.text(L"DJI 4G   ·   2.9.0",239,495,400,35,16,ink,600);
         c.text(L"Windows x64   ·   退出后停止托盘常驻",239,533,380,26,13,muted);
     }
     c.text(guide?L"可随时在「设备概览」重新打开使用引导。":note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);

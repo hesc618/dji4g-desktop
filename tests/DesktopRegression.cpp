@@ -229,8 +229,8 @@ struct Window {
         ok(!a.s.ready&&a.sms.empty()&&a.display.empty()&&!a.loaded,"disconnect purges cached modem data");
         a.pending->state=fixture();a.pending->gotState=true;a.finish(std::move(a.pending));
         ok(!a.s.ready,"ignore late read from previous device");
-        SendMessageW(h,wmIncoming,before,(LPARAM)new Message(sms("02",L"12345",L"test")));
-        SendMessageW(h,wmCall,before,(LPARAM)new Call{4,L"12345",true});
+        SendMessageW(h,wmIncoming,before,a.arrivals.keep(make_unique<Message>(sms("02",L"12345",L"test"))));
+        SendMessageW(h,wmCall,before,a.callsIn.keep(make_unique<Call>(Call{4,L"12345",true})));
         ok(a.sms.empty()&&a.currentCall.status<0,"ignore old notifications");
     }
     void navigation(){
@@ -333,24 +333,16 @@ struct Window {
         page(Network);dropdown(Mode,0);click(SetMode);ok(!a.pending,"cancel mode confirmation");
         dropdown(Cid,1);ok(a.get(Apn)==L"test","profile APN");
         a.set(Apn,L"foo.net");click(SetApn);ok(!a.pending,"cancel APN confirmation");
-        page(Voice);ok(!visible(Route)&&visible(Mic)&&!visible(Mute)&&!visible(VoiceReset),"simple phone view");
-        click(RouteHelp);verifyLayout();ok(visible(Route)&&!visible(Mic)&&visible(VoiceReset),"advanced panel");
-        ok(visible(UsbTransport)&&a.sel(UsbTransport)==UsbAuto,"default USB selector");
-        for(int n:{UsbExclusive,UsbShared,UsbWinMM,UsbAuto})dropdown(UsbTransport,n);
-        dropdown(Route,1);ok(a.probeAT&&a.hostAudio&&!a.useBridge()&&!enabled(VoiceAuto),"AT mode");
-        dropdown(Route,2);ok(!a.hostAudio&&!enabled(Mic)&&!enabled(Speaker)&&!enabled(UsbTransport),"external only");
-        dropdown(Route,3);ok(a.hostAudio&&a.usbOnly&&!a.useBridge()&&enabled(UsbTransport)&&
-            !enabled(VoiceReset)&&!enabled(VoiceImport)&&!enabled(VoiceStop),"USB only never manages the module");
-        a.route.live=true;a.route.automatic=true;a.currentCall={0,L"12345",true};
-        a.bridge=make_unique<VoiceBridge>();a.bridge->down.frames=300;a.retrySound(3);a.warmSound();
-        ok(a.bridge&&!a.route.running()&&!a.route.retried&&!a.warmUntil,"no bridge retry on USB only silence");
-        a.bridge.reset();a.currentCall={};a.route.live=false;a.voiceControls();
-        dropdown(Route,0);dropdown(VoiceGain,2);ok(a.route.level==4,"adjust receive gain");
+        page(Voice);ok(!visible(RingEnabled)&&visible(Mic)&&!visible(Mute)&&!visible(VoiceReset),"simple phone view");
+        click(RouteHelp);verifyLayout();ok(visible(RingEnabled)&&!visible(Mic)&&visible(VoiceReset),"advanced panel");
+        click(RingEnabled);ok(!a.ringEnabled&&a.get(RingEnabled)==L"已关闭","disable ring");
+        click(RingEnabled);ok(a.ringEnabled&&!a.ringer.active(),"enable ringtone without idle playback");
+        dropdown(VoiceGain,2);ok(a.route.level==4,"adjust receive gain");
         dropdown(VoiceGain,0);click(VoiceAuto);ok(!a.route.automatic&&!a.route.scheduledStart,"disable automatic route");
         click(VoiceAuto);ok(a.route.automatic&&!a.route.live&&!a.route.running(),"isolated preview never launches a helper");
         click(RouteHelp);dropdown(Mic,1);dropdown(Speaker,1);verifyLayout();
         click(DeviceTests);verifyLayout();ok(a.testOpen&&!visible(Hang)&&visible(TestStop),"audio subpage");
-        ok(!visible(UsbTransport)&&visible(TestUsb)&&!visible(TestReturn),"USB test is explicit");
+        ok(!visible(RingEnabled)&&visible(TestUsb)&&!visible(TestReturn),"USB test is explicit");
         a.ports.source=3;a.ports.sink=4;
         a.usbTest=make_unique<UsbTrial>();a.usbPage=true;++a.usbGeneration;a.testControls();
         ok(!enabled(TestUsb)&&!enabled(ClipStart)&&enabled(TestStop),"probe and local recording are mutually exclusive");
@@ -693,20 +685,137 @@ struct Window {
         ok(gdi2<=gdi+1&&user2<=user+1&&end<=start+4,"unbounded GUI resources");
         ShowWindow(h,SW_HIDE);
     }
-    static void pcmRoute(){
-        struct PcmPort{
-            bool deny=false;
-            vector<string> calls;
-            void ask(string s){calls.push_back(s);if(deny)throw Rejected{L"ERROR"};}
-        } port;
-        VoiceSession session;
-        session.releasePcm(port);
-        port.deny=true;auto status=session.requestPcm(port);session.releasePcm(port);
-        ok(!session.pcm&&port.calls==vector<string>{"AT+QPCMV=1,2"}&&status.find(L"拒绝")!=W::npos,
-           "no release after rejected route");
-        port.deny=false;port.calls.clear();session.requestPcm(port);session.requestPcm(port);
-        session.releasePcm(port);session.releasePcm(port);
-        ok(!session.pcm&&port.calls==vector<string>{"AT+QPCMV=1,2","AT+QPCMV=0"},"single enable and matching cleanup");
+    void panelGeometry(){
+        a.bookOK=false;
+        a.callState({4,L"12345",true});
+        auto panel=a.callPanel;
+        RECT box{};GetClientRect(panel,&box);
+        ok(box.bottom==px(48)&&box.right<=px(220),"compact single-row incoming pill");
+        auto region=CreateRectRgn(0,0,0,0);
+        ok(GetWindowRgn(panel,region)>0&&!PtInRegion(region,0,0)&&PtInRegion(region,px(1),box.bottom/2),
+           "pill shape");
+        for(int id:{Answer,Hang}){
+            auto b=GetDlgItem(panel,id);
+            RECT r{};GetClientRect(b,&r);
+            ok(r.right==r.bottom&&r.right==px(34)&&GetWindowRgn(b,region)>0&&
+               !PtInRegion(region,0,0)&&PtInRegion(region,r.right/2,r.bottom/2),"round phone button with center hit");
+        }
+        DeleteObject(region);
+        ok(callui::palette(a).primary!=callui::palette(a).base,"legible theme");
+        a.callState({0,L"12345",true});
+        auto dc=GetDC(panel);
+        auto fits=[&](const W& t){
+            auto old=SelectObject(dc,font(13,600));SIZE size{};
+            GetTextExtentPoint32W(dc,t.c_str(),int(t.size()),&size);SelectObject(dc,old);
+            auto r=callui::clockRect(a);
+            return r.right-r.left>=size.cx;
+        };
+        ok(fits(L"01:23"),"minute display not clipped");
+        a.connectedAt=GetTickCount64()-3723000;
+        SendMessageW(panel,WM_TIMER,1,0);
+        ok(a.longClock&&fits(L"01:02:03"),"hour display gets wider only when needed");
+        ReleaseDC(panel,dc);
+        a.callState({});
+    }
+    static void coldTray(){
+        App a;
+        HWND h=CreateWindowW(L"DJI4G.Review",L"QA",WS_POPUP,-6400,-6400,px(width),px(height),
+            nullptr,nullptr,GetModuleHandleW(nullptr),&a);
+        ensure(h!=nullptr,L"tray");
+        a.bookOK=false;a.kick.h=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+        auto ring=[&](){a.callState({4,L"12345",true,1});};
+        ring();
+        ok(a.callPanel&&!a.initialized&&!IsWindowVisible(h),"incoming on cold tray keeps main controls unallocated");
+        SendDlgItemMessageW(a.callPanel,Hang,BM_CLICK,0,0);
+        ok(!a.initialized&&a.pending&&a.pending->kind==Task::DropCall,"reject from tray without constructing controls");
+        if(a.pending)a.finish(std::move(a.pending));
+        ring();
+        ok(a.ringAcknowledged&&!IsWindowEnabled(GetDlgItem(a.callPanel,Answer)),"delayed CLCC cannot trigger a second ring");
+        a.callState({});
+        ok(!a.callPanel&&!a.ringAcknowledged&&!a.initialized,"tray cleanup");
+        ring();SendDlgItemMessageW(a.callPanel,Answer,BM_CLICK,0,0);
+        ok(a.initialized&&!IsWindowVisible(h)&&a.pending&&a.pending->kind==Task::AnswerCall&&!a.loaded,
+           "tray answer initializes audio controls only on request without opening the inbox");
+        if(a.pending){a.pending->error=L"模拟模块繁忙";a.finish(std::move(a.pending));}
+        ok(!a.ringAcknowledged&&IsWindowEnabled(GetDlgItem(a.callPanel,Answer)),"retry after failed answer");
+        a.callState({});DestroyWindow(h);
+    }
+    void panelCases(){
+        a.bookOK=false;
+        auto call=[&](Call c){SendMessageW(h,wmCall,a.deviceEpoch.load(),a.callsIn.keep(make_unique<Call>(std::move(c))));};
+        auto ticket=a.callsIn.keep(make_unique<Call>());
+        ok(a.callsIn.take(ticket)&&!a.callsIn.take(ticket),"one delivery per background result");
+        for(auto code:{wmIncoming,wmDone,wmBench,wmCall})SendMessageW(h,code,a.deviceEpoch.load(),-1);
+        ok(!a.pending&&!a.callPanel&&a.callsIn.items.empty(),"missing results ignored");
+        auto push=[&](int id){SendDlgItemMessageW(a.callPanel,id,BM_CLICK,0,0);};
+        auto shown=[&](int id){return (GetWindowLongPtrW(GetDlgItem(a.callPanel,id),GWL_STYLE)&WS_VISIBLE)!=0;};
+        ok(!a.callPanel&&!a.connectedAt&&!a.ringer.active(),"no idle overlay, clock or sound");
+        int beforeAlerts=trayCalls;
+        a.listening=false;call({4,L"12345",true});
+        ok(!a.callPanel&&!a.ringer.active()&&trayCalls==beforeAlerts,"foreground poll respects paused incoming alerts");
+        call({0,L"12345",true});
+        ok(a.callPanel&&shown(Hang),"established call retains hangup during pause");
+        call({});a.listening=true;
+        auto first=calls({"+CLCC: 1,1,0,0,0,\"12345\""});
+        auto second=calls({"+CLCC: 2,1,4,0,0"});
+        ok(first.slot==1&&second.slot==2&&!sameParty(first,second),"CLCC identity separates anonymous replacement");
+        call(first);call({4,L"",true,1});
+        ok(a.panelName.empty()&&a.panelNumber==L"未知号码"&&!a.connectedAt,"new private caller cannot inherit live name or timer");
+        a.start({},true);push(Answer);call(second);
+        if(a.pending)a.finish(std::move(a.pending));
+        ok(!a.queuedCallAction&&!a.pending,"slot change drops queued answer even with no caller ID");
+        call({});
+        call({4,L"",true});
+        auto panel=a.callPanel;auto flags=GetWindowLongPtrW(panel,GWL_EXSTYLE);
+        ok(panel&&(flags&WS_EX_NOACTIVATE)&&(flags&WS_EX_TOOLWINDOW)&&shown(Answer)&&shown(Hang)&&
+           !a.connectedAt&&a.panelNumber==L"未知号码","no focus steal and both incoming actions");
+        call({4,L"12345",true});
+        ok(a.callPanel==panel&&a.panelName==L"示例联系人"&&a.panelNumber==L"12345","late caller ID updates same panel");
+        wchar_t title[256]{};GetWindowTextW(panel,title,256);
+        ok(W(title).find(L"12345")==W::npos&&W(title).find(a.panelName)==W::npos,"no peer in window title");
+        push(Answer);push(Answer);
+        ok(a.callActing&&a.pending&&a.pending->kind==Task::AnswerCall&&!a.queuedCallAction&&
+           !IsWindowEnabled(GetDlgItem(panel,Hang)),"one answer even on repeated clicks");
+        if(!a.pending)return;
+        call({0,L"",true});
+        ULONGLONG start=a.connectedAt;
+        ok(start&&a.callPanel==panel&&a.panelNumber==L"12345"&&!shown(Answer)&&shown(Hang),"connected, no duplicate control");
+        call({0,L"12345",true});
+        ok(a.connectedAt==start&&callui::elapsed(10,60123)==L"01:00"&&
+           callui::elapsed(10,3723000+10)==L"01:02:03","duration starts at connection and survives repeated events");
+        a.finish(std::move(a.pending));
+        ok(a.pending&&a.pending->kind==Task::UseAudio&&!a.callActing,"only connected answer asks to attach audio");
+        if(!a.pending)return;
+        a.finish(std::move(a.pending));
+        ok(!a.bridge&&a.soundInfo.find(L"语音桥未就绪")!=W::npos,"no microphone before bridge readiness");
+        push(Hang);
+        ok(a.pending&&a.pending->kind==Task::DropCall&&!a.bridge,"hangup from panel");
+        call({});
+        if(a.pending)a.finish(std::move(a.pending));
+        ok(!a.callPanel&&!IsWindow(panel)&&!a.connectedAt&&a.panelName.empty()&&a.panelNumber.empty(),"hangup removes panel");
+        call({2,L"12346",false});call({3,L"12346",false});
+        ok(a.callPanel&&!shown(Answer)&&shown(Hang)&&!a.connectedAt,"outgoing before answer has no timer");
+        call({});call({4,L"12345",true});
+        a.modal=true;push(Answer);
+        ok(a.queuedCallAction==Answer&&!a.pending,"modal defers answer");
+        call({4,L"12346",true});a.modal=false;a.drain();
+        ok(!a.queuedCallAction&&!a.pending&&a.panelName.empty(),"a replacement call cannot inherit an answer");
+        a.modal=true;push(Hang);a.modal=false;SendMessageW(a.callPanel,WM_TIMER,2,0);
+        ok(a.pending&&a.pending->kind==Task::DropCall,"pending reject resumes when modal closes in tray");
+        call({});if(a.pending)a.finish(std::move(a.pending));
+        call({4,L"12345",true});a.start({},true);push(Answer);call({});
+        if(a.pending)a.finish(std::move(a.pending));
+        ok(!a.callPanel&&!a.pending&&!a.queuedCallAction&&!a.audioDeadline,"withdrawn call stays closed after a queued click");
+        auto cycle=[&](){call({4,L"12345",true});call({0,L"12345",true});call({});};
+        for(int i=0;i<4;++i)cycle();
+        auto proc=GetCurrentProcess();DWORD before=0,after=0;
+        auto gdi=GetGuiResources(proc,GR_GDIOBJECTS),user=GetGuiResources(proc,GR_USEROBJECTS);
+        GetProcessHandleCount(proc,&before);
+        for(int i=0;i<100;++i)cycle();
+        GetProcessHandleCount(proc,&after);
+        auto gdi2=GetGuiResources(proc,GR_GDIOBJECTS),user2=GetGuiResources(proc,GR_USEROBJECTS);
+        printf("100 calls: GDI %lu -> %lu, USER %lu -> %lu, handles %lu -> %lu\n",gdi,gdi2,user,user2,before,after);
+        ok(!a.callPanel&&!a.connectedAt&&!a.ringer.active()&&gdi2<=gdi+1&&user2<=user+1&&after<=before+4,"call panel cleanup");
     }
     void interruptProbe(){
         page(Voice);click(DeviceTests);
@@ -724,7 +833,7 @@ struct Window {
         auto part=[&](int seq){
             auto v=sms(to_string(seq),L"12345",W(1,L"甲乙丙"[seq-1]));
             v.total=3;v.ref=8;v.seq=seq;
-            SendMessageW(h,wmIncoming,a.deviceEpoch.load(),LPARAM(new Message(v)));
+            SendMessageW(h,wmIncoming,a.deviceEpoch.load(),a.arrivals.keep(make_unique<Message>(v)));
         };
         part(3);part(1);part(1);
         ok(trayCalls==before&&!a.newCount&&a.display.size()==1&&a.display[0].partial()&&
@@ -816,10 +925,11 @@ int main(int argc,char** argv){
     if(FAILED(CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED)))return 2;
     try{
         for(int scale:{80,96,120,144,192}){
-            dpi=scale;Window window;window.navigation();
+            dpi=scale;Window window;window.navigation();window.panelGeometry();
         }
         dpi=96;{Window window;window.regressions();}
-        Window::pcmRoute();
+        Window::coldTray();
+        {Window window;window.panelCases();}
         {Window window;window.interruptProbe();}
         {Window window;window.longSms();}
         {Window window;window.connectionChanges();}

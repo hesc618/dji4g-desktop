@@ -109,6 +109,7 @@ void App::extra(int id,int code){
         DWORD on=listening?0:1;
         listening=on!=0;
         RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"Listen",REG_DWORD,&on,sizeof on);
+        if(currentCall.ringing())syncPanel();
         SetEvent(kick.h);controls();return;
     }
     if(id==TestToast){notify(true);return;}

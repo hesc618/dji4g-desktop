@@ -5,22 +5,9 @@
 struct VoiceSession {
     Call last;
     UINT_PTR epoch=0;
-    bool pcm=false;
     int queryFailures=0;
     ULONGLONG nextCheck=0,linger=0;
-    template<class Port> W requestPcm(Port& at){
-        if(!pcm){
-            try{at.ask("AT+QPCMV=1,2");pcm=true;}
-            catch(const Rejected&){return L"QPCMV 被拒绝，仅连接 USB 声卡。无声时请改用语音桥";}
-        }
-        return L"模块已接受 QPCMV 临时路由，挂断后请求关闭";
-    }
-    template<class Port> void releasePcm(Port& at){
-        if(!pcm)return;
-        pcm=false;
-        at.ask("AT+QPCMV=0");
-    }
-    void sync(At& at,HWND window,bool force=false){
+    void sync(At& at,App& app,bool force=false){
         auto now=GetTickCount64();
         if(!force&&!at.stream.callEvent&&now<nextCheck)return;
         at.stream.callEvent=false;
@@ -29,21 +16,19 @@ struct VoiceSession {
         catch(const Rejected&){
             nextCheck=now+1500;
             if(last.status>=0&&++queryFailures>=2){
-                PostMessageW(window,wmCall,epoch,0);last={};linger=now+10000;
+                app.callsIn.post(app.window,epoch,make_unique<Call>());last={};linger=now+10000;
             }else if(last.status<0&&now>=linger)nextCheck=now+30000;
             return;
         }
         queryFailures=0;
         nextCheck=now+(c.status>=0||now<linger?1300:120000);
         if(!c.number.empty()&&c.status>=0&&c.number.size()>24)c.number.resize(24);
-        if(force||last.status!=c.status||last.number!=c.number||last.inbound!=c.inbound){
-            auto p=new Call(c);
-            if(!PostMessageW(window,wmCall,epoch,(LPARAM)p))delete p;
+        if(force||last.status!=c.status||last.number!=c.number||last.inbound!=c.inbound||last.slot!=c.slot){
+            app.callsIn.post(app.window,epoch,make_unique<Call>(c));
         }
         last=c;
-        if(c.status<0&&pcm){try{releasePcm(at);}catch(const Rejected&){}}
     }
-    void run(At& at,Job& j,HWND h){
+    void run(At& at,Job& j,App& app){
         auto c=calls(at.ask("AT+CLCC"));
         if(j.kind==Task::DialCall){
             ensure(c.status<0,L"已有通话，请先结束");
@@ -56,14 +41,14 @@ struct VoiceSession {
             ensure(c.status>=0&&sameParty(j.targetCall,c),L"原语音通话已结束或已切换");
             at.ask("AT+CHUP",10000);linger=GetTickCount64()+2500;
         }else if(j.kind==Task::Tone){
-            ensure(c.status==0&&j.value.size()==1&&j.value.find_first_not_of("0123456789#*")==string::npos,L"请在接通后发送按键");
+            ensure(c.status==0&&sameParty(j.targetCall,c)&&j.value.size()==1&&
+                   j.value.find_first_not_of("0123456789#*")==string::npos,L"请在原通话接通后发送按键");
             at.ask("AT+VTS=\""+j.value+"\"");
         }else if(j.kind==Task::UseAudio){
             ensure(c.status==0&&sameParty(j.targetCall,c),L"原通话尚未接通或已切换");
-            if(j.value=="AT")j.note=requestPcm(at);
         }
         if(j.note.empty())j.note=L"语音状态已更新";
-        sync(at,h,true);
+        sync(at,app,true);
     }
 };
 inline void runJob(At& at,Job& j){
@@ -138,6 +123,13 @@ void App::launch(){
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"AutoBridge",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)route.automatic=on!=0;
     n=sizeof on;
     if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"VoiceGain",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS&&(on==2||on==4))route.level=on;
+    n=sizeof on;
+    if(RegGetValueW(HKEY_CURRENT_USER,prefs,L"RingEnabled",RRF_RT_REG_DWORD,nullptr,&on,&n)==ERROR_SUCCESS)ringEnabled=on!=0;
+    auto saved=[](LPCWSTR key)->W{
+        wchar_t value[1024]{};DWORD n=sizeof value;
+        return RegGetValueW(HKEY_CURRENT_USER,prefs,key,RRF_RT_REG_SZ,nullptr,value,&n)==ERROR_SUCCESS?W(value):W{};
+    };
+    selectedMic=saved(L"MicEndpoint");selectedSpeaker=saved(L"SpeakerEndpoint");
     worker=thread([this]{dispatch();});
     pc=pcsetup::inspect();
     route.live=true;scheduleRoute(850);
@@ -148,12 +140,8 @@ void App::dispatch(){
     UINT_PTR epoch=deviceEpoch.load();voice.epoch=epoch;
     W attachment;
     auto resetVoice=[&](){
-        if(voice.last.status>=0||voice.linger)PostMessageW(window,wmCall,voice.epoch,0);
+        if(voice.last.status>=0||voice.linger)callsIn.post(window,voice.epoch,make_unique<Call>());
         voice={};voice.epoch=epoch;
-    };
-    auto releasePcm=[&](){
-        // Never send cleanup to a device that replaced the original one.
-        if(at&&voice.epoch==deviceEpoch.load())try{voice.releasePcm(*at);}catch(...){}
     };
     HANDLE waits[]={stop.h,kick.h};
     int state=-1;
@@ -161,8 +149,7 @@ void App::dispatch(){
         if(state!=code){PostMessageW(window,wmWatch,code,0);state=code;}
     };
     auto postSms=[&](unique_ptr<Message> m){
-        auto raw=m.release();
-        if(!PostMessageW(window,wmIncoming,epoch,(LPARAM)raw))delete raw;
+        arrivals.post(window,epoch,std::move(m));
     };
     while(WaitForSingleObject(stop.h,0)!=WAIT_OBJECT_0){
         unique_ptr<Job> j;
@@ -175,7 +162,7 @@ void App::dispatch(){
             epoch=deviceEpoch.load();at.reset();resetVoice();attachment.clear();
         }
         if(!listening&&!j&&voice.last.status<0&&GetTickCount64()>=voice.linger){
-            releasePcm();at.reset();status(0);
+            at.reset();status(0);
             WaitForMultipleObjects(2,waits,FALSE,INFINITE);continue;
         }
         W error;
@@ -188,7 +175,7 @@ void App::dispatch(){
             else postSms(std::move(m));
         };
         try{
-            if(j&&j->kind==Task::Reconnect){releasePcm();at.reset();resetVoice();}
+            if(j&&j->kind==Task::Reconnect){at.reset();resetVoice();}
             if(!at){
                 auto attached=pcsetup::inspect();
                 waitForDevice=!attached.roots||attached.state()==pcsetup::State::NeedsDriver;
@@ -256,11 +243,10 @@ void App::dispatch(){
             }
             else if(j&&j->kind==Task::Speed){
                 opt::Engine engine{*at,stop.h,cancelTest,[&](opt::Update u){
-                    auto p=new opt::Update(std::move(u));
-                    if(!PostMessageW(window,wmBench,0,(LPARAM)p))delete p;
+                    measurements.post(window,epoch,make_unique<opt::Update>(std::move(u)));
                 },[&]{
                     if(!at->stream.events.empty())dispatchEvents();
-                    if(at->stream.callEvent)voice.sync(*at,window);
+                    if(at->stream.callEvent)voice.sync(*at,*this);
                     if(voice.last.status>=0)throw opt::Cancel{};
                 }};
                 engine.run(j->survey,*j);
@@ -270,18 +256,18 @@ void App::dispatch(){
                     watcher=SmsWatch{};resetVoice();
                     watcher.eventMode=j->gotState&&j->state.cnmi.find(L",1,")!=W::npos&&j->state.urc.find(L"usbat")!=W::npos;
                 }
-            }else if(j&&j->kind>=Task::DialCall)voice.run(*at,*j,window);
+            }else if(j&&j->kind>=Task::DialCall)voice.run(*at,*j,*this);
             else if(j)runJob(*at,*j);
             if(j&&j->kind==Task::DeleteSms)watcher.erased(j->erase);
             if(j&&j->gotState)j->record=opt::inspect(at->deviceKey);
-            voice.sync(*at,window);
+            voice.sync(*at,*this);
             if(listening||voice.last.status>=0||GetTickCount64()<voice.linger){
                 dispatchEvents();
                 status(!listening?0:watcher.eventMode?1:2);
                 auto now=GetTickCount64();auto wake=min(watcher.next,voice.nextCheck);
                 if(!j&&!at->stream.callEvent&&at->stream.events.empty())
                     at->idle(stop.h,kick.h,DWORD(wake>now?wake-now:0));
-            }else{releasePcm();at.reset();}
+            }else{at.reset();}
         }catch(const Rejected& e){
             W stage;
             if(j)switch(j->kind){
@@ -299,14 +285,12 @@ void App::dispatch(){
         if(!error.empty()&&!at){resetVoice();status(3);}
         if(j){
             j->error=error;
-            auto raw=j.release();
-            if(!PostMessageW(window,wmDone,0,(LPARAM)raw))delete raw;
+            replies.post(window,epoch,std::move(j));
         }
         for(auto& m:afterInbox)postSms(std::move(m));
         if(!error.empty()&&!at&&listening)
             WaitForMultipleObjects(2,waits,FALSE,waitForDevice?INFINITE:8000);
     }
-    releasePcm();
 }
 void App::start(Job j,bool quiet){
     if(busy||quitting||modal){if(!quiet&&busy){note=L"正在访问模块，请稍后重试";redraw();}return;}

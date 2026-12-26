@@ -23,6 +23,8 @@
 !/docs/TESTING.md
 !/docs/images/
 /docs/images/*
+!/docs/images/call.png
+!/docs/images/connected.png
 !/docs/images/guide.png
 !/docs/images/overview.png
 !/docs/images/phone.png
@@ -33,6 +35,7 @@
 !/native/audio_test.hpp
 !/native/audio_ui.hpp
 !/native/benchmark.hpp
+!/native/call_ui.hpp
 !/native/contacts.hpp
 !/native/device.hpp
 !/native/device_setup.hpp

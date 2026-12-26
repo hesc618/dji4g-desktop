@@ -137,21 +137,13 @@ function Select-VoiceTools {
     }finally{$picker.Dispose()}
 }
 function Import-VoiceFiles([string]$Path){
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
     $root=Split-Path -Parent $cache
     $null=[IO.Directory]::CreateDirectory($root)
     $stage=Join-Path $root ([Guid]::NewGuid().ToString('N'))
     $null=[IO.Directory]::CreateDirectory($stage)
     try{
-        $zip=[IO.Compression.ZipFile]::OpenRead((Resolve-Path -LiteralPath $Path).Path)
-        try{
-            foreach($name in $manifest.Keys){
-                $entry=$zip.GetEntry("assets/voice-runtime/$name")
-                if(!$entry -or $entry.Length -lt 1 -or $entry.Length -gt 2000000){throw "不兼容的 APK 组件 $name"}
-                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,(Join-Path $stage $name))
-            }
-        }finally{$zip.Dispose()}
-        if(!(Test-VoiceFiles $stage)){throw '组件校验未通过，已保留原缓存。'}
+        $localPlan=@{Files=$manifest;Prefix='assets/voice-runtime/';EntryLimit=2000000;Limit=268435456;Archive=$null}
+        Expand-VoiceArchive $localPlan $Path $stage -LocalApk
         $null=[IO.Directory]::CreateDirectory($cache)
         foreach($name in $manifest.Keys){
             $source=Join-Path $stage $name
@@ -276,15 +268,15 @@ function Receive-VoiceArchive($Plan,[string]$Output){
     }
     throw 'GitHub 重定向过多。'
 }
-function Expand-VoiceArchive($Plan,[string]$Archive,[string]$Folder){
-    $script:code=25
+function Expand-VoiceArchive($Plan,[string]$Archive,[string]$Folder,[switch]$LocalApk){
+    if(!$LocalApk){$script:code=25}
     $file=Get-Item -LiteralPath $Archive
-    if(!$file.Length -or $file.Length -gt $Plan.Limit){throw '无效的压缩包大小。'}
+    if($file.PSIsContainer -or !$file.Length -or $file.Length -gt $Plan.Limit){throw '无效的压缩包大小。'}
     if($Plan.Archive -and !(Test-FileSet $file.DirectoryName @{$file.Name=$Plan.Archive} $Plan.Limit)){
         throw '连接工具压缩包校验失败。'
     }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip=[IO.Compression.ZipFile]::OpenRead($Archive)
+    $zip=[IO.Compression.ZipFile]::OpenRead($file.FullName)
     try{
         $chosen=@{}
         foreach($entry in $zip.Entries){
@@ -308,14 +300,15 @@ function Expand-VoiceArchive($Plan,[string]$Archive,[string]$Folder){
                 try{
                     $buf=New-Object byte[] 65536
                     while(($n=$inputStream.Read($buf,0,$buf.Length)) -gt 0){
-                        if($dest.Length+$n -gt $Plan.EntryLimit){throw '组件超过大小限制。'}
+                        if($dest.Length+$n -gt $chosen[$key].Length){throw '组件超过大小限制。'}
                         $dest.Write($buf,0,$n)
                     }
+                    if($dest.Length -ne $chosen[$key].Length){throw '组件不完整。'}
                 }finally{$dest.Dispose()}
             }finally{$inputStream.Dispose()}
         }
     }finally{$zip.Dispose()}
-    if(!(Test-VoicePackage $Plan $Folder)){throw '下载文件未通过校验。'}
+    if(!(Test-VoicePackage $Plan $Folder)){throw '组件未通过校验，已保留原缓存。'}
 }
 function Clear-VoiceStage($Plan,[string]$Folder){
     if(![IO.Directory]::Exists($Folder)){return}
@@ -416,9 +409,9 @@ function Get-VoiceState([string]$Details){
 function Format-VoiceStatus([string]$Details){
     $s=Get-VoiceState $Details
     if($s.Ready){
-        $summary='模块 USB 音频、播放和采集均已就绪。请选择 USB 直连。实际双向声音需在通话时确认。'
+        $summary='语音桥已就绪。请在电话页选择麦克风和扬声器，实际双向声音需在通话时确认。'
     }elseif(!$s.Enabled){
-        $summary='模块 USB 音频未开启。请在电话页检查自动启动或选择「立即启动」。'
+        $summary='模块 USB 音频未开启。请在使用引导中检查声卡与授权。'
     }else{
         $summary='模块通道不完整，请检查语音桥。'
     }
@@ -463,7 +456,7 @@ function Invoke-VoiceRoute {
     $null=Invoke-Module 'test "$(cat /sys/class/android_usb/android0/idVendor)" = 2ca3 && test "$(cat /sys/class/android_usb/android0/idProduct)" = 4006 && test "$(uname -r)" = 3.18.44 && test "$(id -u)" = 0 && test -x /usr/bin/alsaucm_test'
     $dir='/run/dji4g-voice'
     # Only our pid file together with the executable path proves ownership. Never kill by name.
-    $owned='test -d /run/dji4g-voice && cd /run/dji4g-voice && test -s bridge.pid && read p <bridge.pid && test "$(readlink /proc/$p/exe)" = /run/dji4g-voice/mavo-pcm-bridge.armv7'
+    $owned='test -d /run/dji4g-voice && cd /run/dji4g-voice && test -s bridge.pid && read p <bridge.pid && test "$p" -gt 1 && test "$(readlink /proc/$p/exe)" = /run/dji4g-voice/mavo-pcm-bridge.armv7'
     $status='echo -n UAC=; cat /sys/class/android_usb/f_audio/audio_enable; grep "^qdc507" /proc/modules | cut -d" " -f1; for d in p c; do f=/proc/asound/card0/pcm4$d/sub0/status; if test -f "$f"; then echo "$d $(head -n1 "$f")"; fi; done; if '+$owned+'; then echo OWNED=1; if grep -q "VoLTE route session active on hw:0,4" bridge.log; then echo LIVE=1; fi; fi; true'
     $details=Invoke-Module $status
     $state=Get-VoiceState $details

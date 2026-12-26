@@ -62,6 +62,13 @@ try{
     Resolve-VoiceFiles ''
     Assert-Voice (Test-VoiceFiles $cache) 'Auto-discovery did not extract verified cache'
     Import-VoiceFiles $testFile
+    $dup=[IO.Compression.ZipFile]::Open($testFile,'Update')
+    try{
+        $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($dup,(Join-Path $assets $files[0]),"assets/voice-runtime/$($files[0])")
+    }finally{$dup.Dispose()}
+    $failed=$false
+    try{Import-VoiceFiles $testFile}catch{$failed=$true}
+    Assert-Voice ($failed -and (Test-VoiceFiles $cache)) 'Duplicate APK entry accepted or cache damaged'
     [IO.File]::Delete($testFile)
     Resolve-VoiceFiles ''
     Assert-Voice (Test-VoiceFiles $cache) 'Cannot use cached components after moving the APK'

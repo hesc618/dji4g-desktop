@@ -4,7 +4,7 @@
 #include <cstdio>
 namespace sim{
     int captures=0,playbacks=0,headers=0,writes=0;
-    bool deny=false;
+    bool deny=false,denyPlay=false,denyPrepare=false,denyWrite=false,looped=false;
     HWAVEIN mic=(HWAVEIN)42;
     HWAVEOUT speaker=(HWAVEOUT)43;
     MMRESULT openIn(HWAVEIN* h,int,WAVEFORMATEX* f,DWORD_PTR,DWORD_PTR,DWORD){
@@ -13,14 +13,19 @@ namespace sim{
         ++captures;*h=mic;return 0;
     }
     MMRESULT openOut(HWAVEOUT* h,int,WAVEFORMATEX* f,DWORD_PTR,DWORD_PTR,DWORD){
-        ensure(!playbacks&&f->nChannels==1,L"output");++playbacks;*h=speaker;return 0;
+        ensure(!playbacks&&f->nChannels==1,L"output");
+        if(denyPlay)return MMSYSERR_ERROR;
+        ++playbacks;*h=speaker;return 0;
     }
     MMRESULT prepare(HANDLE,WAVEHDR* p,UINT){
+        if(denyPrepare)return MMSYSERR_ERROR;
         ++headers;p->dwFlags=WHDR_PREPARED;return 0;
     }
     MMRESULT unprepare(HANDLE,WAVEHDR* p,UINT){--headers;p->dwFlags=0;return 0;}
     MMRESULT submit(HANDLE,WAVEHDR* p,UINT){
         ensure((p->dwFlags&WHDR_PREPARED)&&p->dwBufferLength>0,L"header");
+        if(denyWrite)return MMSYSERR_ERROR;
+        looped=(p->dwFlags&WHDR_BEGINLOOP)&&(p->dwFlags&WHDR_ENDLOOP)&&p->dwLoops==MAXDWORD;
         p->dwFlags=WHDR_INQUEUE|WHDR_PREPARED;++writes;return 0;
     }
     MMRESULT ok(HANDLE){return 0;}
@@ -48,26 +53,27 @@ int main(){
         probe.rx=0;ensure(!probe.passed(),L"playback alone is insufficient");
         probe.rx=16000;probe.fault=E_ABORT;ensure(!probe.passed(),L"cancelled USB probe");
         for(int t=0;t<100;++t){
-            PcmFifo mic,radioOut,radioIn,speaker;
-            AudioPipe up,down;
-            array<short,160> data{},rendered{};
-            data.fill(12000);mic.push(data.data(),80);
-            VoiceBridge::transfer(mic,radioOut,up,false,1);
-            ensure(!radioOut.used&&mic.used==80,L"shared partial packet");
-            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,false,1);
-            data.fill(-17000);radioIn.push(data.data(),160);
-            VoiceBridge::transfer(radioIn,speaker,down,false,2);
-            ensure(speaker.pop(rendered.data(),160)==160&&rendered[159]==-32768&&down.maximum==17000,L"downlink gain and saturation");
-            ensure(radioOut.pop(rendered.data(),160)==160&&rendered[0]==12000&&up.maximum==12000,L"uplink independent of gain");
-            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,true,1);
-            mic.push(data.data(),80);VoiceBridge::transfer(mic,radioOut,up,false,1);
-            ensure(radioOut.pop(rendered.data(),160)==160&&!rendered[79]&&rendered[80]==-17000,L"no pre-unmute samples");
-            for(int i=0;i<20;++i){
-                radioIn.push(data.data(),160);VoiceBridge::transfer(radioIn,speaker,down,false,1);
-            }
-            ensure(speaker.used==960&&down.dropped==14,L"bounded independent playback");
+            CallRing ring;
+            int before=sim::writes;
+            ensure(!ring.start(-1)&&ring.start(0)&&ring.start(0),L"ringing is idempotent");
+            ensure(sim::playbacks==1&&sim::headers==1&&sim::looped&&sim::writes==before+1&&
+                !sim::captures&&ring.header.dwBufferLength==48000,L"one repeating buffer, no microphone");
+            auto peak=[&](int start,int count){
+                return AudioPipe::level((char*)(ring.samples.data()+start),count*2);
+            };
+            ensure(peak(0,2720)>4000&&!peak(2720,1520)&&peak(4240,2720)>4000&&!peak(6960,17040),
+                L"two pulses with quiet gaps");
+            ring.stop();ring.stop();
+            ensure(!ring.active()&&!sim::headers&&!sim::playbacks&&!ring.samples.capacity(),L"stop releases all ring resources");
         }
-        puts("100 bidirectional shared PCM runs, mute boundary, gain clipping, overflow and USB thresholds passed.");
+        for(auto flag:{&sim::denyPlay,&sim::denyPrepare,&sim::denyWrite}){
+            CallRing ring;*flag=true;
+            ensure(!ring.start(0)&&!ring.active()&&!sim::headers&&!sim::playbacks,L"unavailable audio output cleanly stops");
+            *flag=false;
+            ensure(ring.start(0),L"subsequent ring retries");
+        }
+        ensure(!sim::headers&&!sim::playbacks,L"ring destructor");
+        puts("100 ringtone lifecycles and open / prepare / write failure recovery passed.");
         // Simulate the call path independently of the device-test page.
         for(int t=0;t<100;++t){
             AudioPipe pipe;pipe.openOutput(0);pipe.openInput(0);

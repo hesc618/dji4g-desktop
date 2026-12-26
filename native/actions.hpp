@@ -12,9 +12,18 @@ void App::finish(unique_ptr<Job> j){
             testStatus=recovery?L"设备重新连接，原配置待核实":L"设备重新连接，请重新检查当前参数";
         }
         note=L"设备已变化，已忽略旧连接返回的结果";
-        controls();redraw();drain();return;
+        if(initialized){controls();redraw();drain();}
+        return;
+    }
+    if(j->kind==Task::AnswerCall||j->kind==Task::DropCall){
+        if(!j->error.empty()&&callActing)ringAcknowledged=false;
+        callActing=false;panelButtons();updateRinger();
     }
     resumeProbe();
+    if(!initialized&&j->kind==Task::DropCall){
+        if(quitting)DestroyWindow(window);
+        return;
+    }
     if(j->kind==Task::ObservePlan&&!quitting){
         if(!j->error.empty()){
             pausePlan();retainedAim=-1;recordVerified=false;recordRestored=false;
@@ -44,7 +53,6 @@ void App::finish(unique_ptr<Job> j){
         drain();return;
     }
     if(!quitting&&j->kind==Task::UseAudio&&acceptAudioJob(*j)){
-        if(j->value=="AT")pcmStatus=j->error.empty()?j->note:j->error;
         if(j->error.empty())connectSound(j->afterRoute);
         else{resetAttachment();soundInfo=L"通话状态未确认，请重新接入";}
     }
@@ -120,13 +128,16 @@ void App::drain(){
     if(!initialized||busy||quitting||modal)return;
     if(queuedCallAction){
         int id=queuedCallAction;queuedCallAction=0;
-        if(currentCall.status>=0&&sameParty(queuedParty,currentCall)&&
-           (id==Hang||currentCall.status==queuedParty.status))voiceAction(id,0);
+        bool valid=currentCall.status>=0&&sameParty(queuedParty,currentCall)&&
+            (id==Hang||currentCall.status==queuedParty.status);
+        queuedParty={};
+        if(valid)voiceAction(id,0);
+        else{panelButtons();updateRinger();}
         if(busy)return;
     }
     if(route.recheck){
         route.recheck=false;
-        if(route.attaching&&hostAudio&&!bridge&&currentCall.status==0&&sameParty(preparingCall,currentCall)){
+        if(route.attaching&&!bridge&&currentCall.status==0&&sameParty(preparingCall,currentCall)){
             Job j;j.kind=Task::UseAudio;j.targetCall=preparingCall;j.callId=callId;j.afterRoute=true;
             start(std::move(j));return;
         }
@@ -212,7 +223,7 @@ void App::command(int id,int code){
     };
     try{
         Job j;
-        if(id==VoiceGuide&&tab==Voice&&!testOpen&&useBridge()){
+        if(id==VoiceGuide&&tab==Voice&&!testOpen){
             if(route.preparing()||(pc.voice()&&ports.usb()&&route.missingPackages()))prepareVoice();
             else{page(Overview);guideAction(Guide);}
             return;
@@ -222,7 +233,7 @@ void App::command(int id,int code){
         if(id>=Priority&&id<=UndoPlan){priorityAction(id,code);return;}
         if(picker(id)&&code==BN_CLICKED){pick(id);return;}
         if((id>=DeviceTests&&id<=RescanAudio)||id==TestUsb||id==TestReturn){testCommand(id,code);return;}
-        if((id>=Voice&&id<Optimize)||id==UsbTransport){voiceAction(id,code);return;}
+        if(id>=Voice&&id<Optimize){voiceAction(id,code);return;}
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
@@ -236,7 +247,7 @@ void App::command(int id,int code){
             ensure(INT_PTR(ShellExecuteW(window,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32,
                    L"请在安装目录中查看 ThirdPartyNotices.txt");
             break;}
-        case RouteHelp:case VoiceGain:case VoiceAuto:case VoiceInspect:case VoiceReset:case VoiceImport:case VoiceStop:
+        case RouteHelp:case VoiceGain:case VoiceAuto:case VoiceInspect:case VoiceReset:case RingEnabled:case VoiceStop:
             routeAction(id);break;
         case ExitApp:quit();break;
         case Refresh:start();break;
@@ -350,7 +361,7 @@ void App::quit(){
     if(route.picking()){
         show();note=L"请先完成或取消文件选择，再退出";redraw();return;
     }
-    route.cancelSetup();
+    closePanel();route.cancelSetup();
     if(busy){quitting=true;ShowWindow(window,SW_HIDE);timers();}
     else DestroyWindow(window);
 }
