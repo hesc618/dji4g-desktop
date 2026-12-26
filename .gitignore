@@ -29,4 +29,5 @@
 !/tools/
 /tools/*
 !/tools/VoiceRoute.ps1
+!/tools/StageRelease.ps1
 !/tools/CloseVoiceUsb.cpp

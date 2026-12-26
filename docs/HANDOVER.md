@@ -1,6 +1,25 @@
 # 开发接手指南
 
-从 [README](../README.md) 构建后，构建脚本会执行 `VoiceRoute.Tests.ps1`、`Check.exe`、`AudioSimulation.exe` 和 `DesktopRegression.exe`，分别检查语音助手、业务逻辑、模拟音频和桌面交互。它们不向真实模块发送请求。需要验证原生菜单弹出与关闭时，另运行 `build\native\DesktopRegression.exe --popup-smoke`。详细范围见[测试记录](TESTING.md)。需要调界面时，可用构建脚本中的编译和链接参数单独编译 `tests\UiFixture.cpp`。它使用合成数据和屏幕外的预览窗口，检查绘制前的状态转换。发送 WM_CLOSE 关闭预览。
+当前版本是 **2.5.1**，面向 Windows x64 和一代 QDC507。默认分支为 `main`，正式版本用 `v主版本.次版本.修订号` 标签定位。维护时从 [README](../README.md) 开始，涉及设备写入时先看[恢复规则](#本地数据与恢复)。
+
+## 先跑离线验证
+
+在 Windows x64、PowerShell 7 里进入仓库根目录。编译器和 WiX 安装在当前用户的开发工具目录。运行语音助手的兼容性测试还需要 Windows PowerShell 5.1。没有模块、SIM 卡、ADB 或 APK 也能运行这组测试。
+
+```powershell
+.\native\toolchain.ps1
+.\native\build.ps1
+.\build\native\DesktopRegression.exe --popup-smoke
+```
+
+| 入口 | 覆盖范围 |
+| --- | --- |
+| `tests/VoiceRoute.Tests.ps1` | 用合成 APK 测试缓存、校验、状态解析和隐藏进程启动 |
+| `native/check.cpp` | 参数、恢复记录、短信、通讯录、音频队列和静音阈值 |
+| `tests/AudioSimulation.cpp` | 模拟通话、静音、播放、五秒录放和资源回收 |
+| `tests/DesktopRegression.cpp` | 真实 Win32 控件配合模拟设备，覆盖菜单、快捷键、选择状态、迟到回调和循环切页 |
+
+构建脚本自动跑前四项。最后一条命令另外检查四个 Windows 菜单的实际弹出与关闭。仅测试代码时可用 `-NoInstaller`。单独编译 `tests/UiFixture.cpp` 能用合成数据预览页面。它创建屏幕外窗口，以 WM_CLOSE 退出。不要把真实短信截图、录音或调试日志当测试样本。测试基线见[测试记录](TESTING.md)。
 
 ## 先看这几处
 
@@ -14,6 +33,7 @@
 | `voice.hpp`、`usb_audio.hpp`、`voice_ui.hpp` | 呼叫、WASAPI 独占流、WinMM 设备及共享回退、峰值和播放计数 |
 | `voice_route.hpp`、`voice_route_ui.hpp` | 进程等待、事件合并、通话关联、超时和一次性恢复 |
 | `tools/VoiceRoute.ps1` | 按需执行的语音助手，负责本地组件、已授权 ADB 和临时会话 |
+| `native/setup.wxs`、`tools/StageRelease.ps1` | MSI 安装范围、升级标识、解包校验和发布附件准备 |
 | `audio_test.hpp`、`audio_ui.hpp` | 手动设备检测和五秒录放测试 |
 | `optimizer.hpp`、`benchmark.hpp`、`priority_ui.hpp` | 驻留判断、配置恢复、测速与优先级策略 |
 
@@ -38,13 +58,22 @@
 
 ## 发布流程
 
-1. 更新 `app.rc`、`client.manifest`、`paint.hpp` 的版本号和 `setup.wxs`。升级生成新 Product Id，保留 UpgradeCode、组件 GUID 和安装路径。WiX 在安装新组件后移除旧版本，以保留当前账户偏好与启动快捷方式。ICE91 对当前用户安装属于预期提示。从 2.5.0 开始，每次升级递增 MSI 的前三段版本号之一，已移除同版本覆盖选项。
-2. 从干净的已跟踪文件构建，核对离线用例和安装内容。确认普通构建不会发短信、拨号、测速或写模块。实测涉及断网或写入时先告知使用者并确认备用网。
-3. 检查 Git 暂存清单、个人路径、号码、设备标识、凭据、导出报告以及打包文件。使用合成数据复现错误，禁止直接附上真实短信或通话截图。
-4. 保持仓库私有，给验证过的提交打版本标签。只附发布所需的安装包、维护工具和 SHA-256 清单。升级前退出应用，升级后验证启动、托盘、短信和语音状态。
+1. **确认版本。** 同步 `native/app.rc`、`client.manifest`、`paint.hpp` 和 `setup.wxs`。为新版本生成新的 Product Id，保留 UpgradeCode、组件 GUID 和安装位置。MSI 比较前三段版本号，单改 EXE 的第四段不能用于常规升级。不要覆盖已发布标签和附件。
+2. **检查提交。** 核对 `origin/main..HEAD` 的每个提交、提交者信息及 `git ls-files`。私有研究材料、设备标识、个人路径、测试报告原件、密钥、缓存和日志都不进入 Git。对误入未发布历史的资料，应在推送前从相应提交移除。只在最后的文件版本里删掉仍会保留旧内容。
+3. **从干净目录构建。** 用 `git archive` 解出拟发布提交，在解出的目录执行离线验证。WiX 的 ICE91 是按用户安装的预期提示。验证升级时先退出应用并保留原设置。源码相同也可能因为 PE 时间戳、MSI 包标识等产生不同的文件摘要。
+4. **准备附件。** 在经核对的构建目录上运行下方脚本。脚本使用本机 WiX 解包，比较版本、产品标识、权限、文件清单和三个嵌入文件的内容。输出新的 `assets` 目录，仅含安装包和对应校验清单。它不会联网、启动模块或创建 Release。
+5. **发布与复核。** 再确认目标仓库为私密，推送审核过的提交和对应标签。创建正式版草稿，附上两个文件，逐项核对摘要和版本说明后发布。重新下载附件并与本地文件逐字节比较，确认标签与发布提交一致。独立维护工具可改变 USB 配置，不随常规版发布。
 
-## 建议下一轮验证
+```powershell
+$release = .\tools\StageRelease.ps1
+Get-ChildItem -LiteralPath $release.Assets
+Get-Content -LiteralPath (Join-Path $release.Assets 'SHA256SUMS.txt')
+```
 
-- 用用户同意的真实通话记录双方听感、上行与下行电平。检查接听、挂断、USB 断开及多块同名声卡。不要保留号码或音频。
-- 用专门准备的测试短信验证 ME、SM、长短信和删除中途断开。模拟测试不能代替不同固件的实测。
-- 观察长时间后台驻留、网络切换及多候选混合回退。某些固件解锁后需要重启，先保证恢复能力。
+`StageRelease.ps1` 默认检查 `build\native`，可用 `-BuildDirectory` 指向指定构建目录。请只从输出的 `assets` 取附件，不能上传整个构建目录。解包产生的 WiX 文件可能含本机路径，留在本机。
+
+## 下一步建议
+
+- 在用户同意的前提下补测呼出、连续来电、接听后切换设备及多块同名声卡。来电双向有声已有一次实机确认。只记录听感、峰值和帧数。
+- 准备专用测试短信验证 ME、SM、长短信和删除中途断开。不要动用户真实收件箱。
+- 延长后台观察，核对电脑休眠唤醒、模块断电重连和不同固件下的多目标回退。需要写配置或中断连接时，先告知用户并准备备用网络。
