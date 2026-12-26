@@ -209,7 +209,11 @@ void App::command(int id,int code){
     };
     try{
         Job j;
-        if(id==VoiceGuide&&tab==Voice){page(Overview);guideAction(Guide);return;}
+        if(id==VoiceGuide&&tab==Voice&&!testOpen){
+            if(route.preparing()||(pc.voice()&&ports.usb()&&route.missingPackages()))prepareVoice();
+            else{page(Overview);guideAction(Guide);}
+            return;
+        }
         if(id>=Guide&&id<=GuideTools){guideAction(id);return;}
         if((id>=Directory&&id<=BookSms)||id==SaveSender){peopleAction(id,code);return;}
         if(id>=Priority&&id<=UndoPlan){priorityAction(id,code);return;}
@@ -219,6 +223,16 @@ void App::command(int id,int code){
         if(id>Optimize&&id<=FieldReport){if(code==BN_CLICKED)optimizerAction(id);else redraw();return;}
         switch(id){
         default:extra(id,code);break;
+        case Credits:
+            if(tab==Options){credits=!credits;controls();redraw();}
+            break;
+        case SourceLinks:{
+            if(tab!=Options||!credits)break;
+            W path=exePath();path.resize(path.find_last_of(L"\\")+1);
+            path+=L"ThirdPartyNotices.txt";
+            ensure(INT_PTR(ShellExecuteW(window,L"open",path.c_str(),nullptr,nullptr,SW_SHOWNORMAL))>32,
+                   L"请在安装目录中查看 ThirdPartyNotices.txt");
+            break;}
         case RouteHelp:case VoiceGain:case VoiceAuto:case VoiceInspect:case VoiceReset:case VoiceImport:case VoiceStop:
             routeAction(id);break;
         case ExitApp:quit();break;
@@ -332,6 +346,7 @@ void App::quit(){
     if(route.picking()){
         show();note=L"请先完成或取消文件选择，再退出";redraw();return;
     }
+    route.cancelSetup();
     if(busy){quitting=true;ShowWindow(window,SW_HIDE);timers();}
     else DestroyWindow(window);
 }

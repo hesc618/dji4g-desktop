@@ -30,6 +30,7 @@ void App::drawButton(const DRAWITEMSTRUCT& d){
     int id=d.CtlID;
     bool menu=id<=Options||id==Air||id==Diagnostics||id==Voice||id==Optimize||id==People,active=id==tab,disabled=d.itemState&ODS_DISABLED,down=d.itemState&ODS_SELECTED;
     bool primary=id==GuideDone||(id==GuideUsb&&pc.state()==pcsetup::State::NeedsDriver)||
+        ((id==GuidePhone||id==VoiceGuide)&&!route.preparing()&&route.missingPackages())||
         (id==VoiceAuto&&route.automatic)||(id==Directory&&!recents)||(id==Recents&&recents)||id==ToDial||id==SavePerson||id==RunPlan||(id==Batch&&batch)||id==ClipStart||id==TestBeep||id==PlayClip||id==DeviceTests||(id==LiveGraph&&!ranking)||(id==Leader&&ranking)||id==Begin||id==Mark||id==Dial||id==Answer||(id==Mute&&micMuted)||id==Refresh||id==Compose||id==Reply||id==Send||(id==LoadAll&&showAll)||(id==LoadRead&&!showAll)||id==SetMode||id==SetApn||(id==Auto&&autoRead)||(id==Launch&&autoStart);
     int w=MulDiv(d.rcItem.right,96,dpi),h=MulDiv(d.rcItem.bottom,96,dpi);
     Canvas c{d.hDC};
@@ -191,6 +192,23 @@ void App::paint(Canvas c){
         c.row(L"注册",s.reg,603,404,332);
         c.row(L"默认出口",s.link.route,603,439,332);
         c.text(L"重连只重新打开管理口。恢复自动制式不会清除频段或小区锁，解锁请到「频段与小区」。",239,480,699,29,13,muted);
+    }else if(credits){
+        c.card(215,103,752,367);
+        c.text(L"参考与致谢",239,123,641,35,18,ink,650);
+        c.text(L"感谢这些作者和社区公开实现、记录实测结果，也感谢每一位参与验证的用户。",239,165,689,26,13,muted);
+        auto row=[&](int y,LPCWSTR project,LPCWSTR why){
+            c.fill(239,y,699,1,faint);
+            c.text(project,239,y+9,328,29,14,ink,600);
+            c.text(why,573,y+9,365,29,13,muted);
+        };
+        row(204,L"moluncn / MaVo",L"模块端语音组件和 PCM 桥接程序");
+        row(254,L"Genymobile / scrcpy   ·   Android",L"Windows 版 ADB 连接工具的下载来源");
+        row(304,L"kenneth-mid / CellBridge-for-b",L"每通电话重建音频会话的经验");
+        row(354,L"SheldonJoO / DJiPhone-Kit",L"语音通道状态和通话过程的检查");
+        row(404,L"LLVM-MinGW   ·   WiX Toolset",L"Windows 原生编译工具和安装包制作");
+        c.card(215,479,752,117);
+        c.text(L"DJI 4G Desktop   ·   MIT",239,495,380,35,16,ink,600);
+        c.text(L"第三方组件遵循各自许可。完整列表可离线查看。",239,533,381,27,13,muted);
     }else{
         c.card(215,103,752,213);
         c.text(L"登录后在托盘启动",239,133,461,33,16,ink,600);
@@ -202,8 +220,8 @@ void App::paint(Canvas c){
         c.text(L"配置备份",239,355,398,33,16,ink,600);
         c.text(L"修改制式、APN、频段或小区前自动保存，不含短信。",239,392,484,30,13,muted);
         c.card(215,479,752,117);
-        c.text(L"DJI 4G   ·   2.6.0",239,495,400,35,16,ink,600);
-        c.text(L"Windows x64    /    WinUSB    /    退出后停止托盘常驻",239,533,525,26,13,muted);
+        c.text(L"DJI 4G   ·   2.7.0",239,495,400,35,16,ink,600);
+        c.text(L"Windows x64   ·   退出后停止托盘常驻",239,533,380,26,13,muted);
     }
     c.text(guide?L"可随时在「设备概览」重新打开使用引导。":note,217,604,tab==Optimize?(hasReport?451:615):747,32,13,muted);
 }

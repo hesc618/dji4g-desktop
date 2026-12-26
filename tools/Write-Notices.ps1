@@ -12,8 +12,32 @@ foreach($name in 'COPYING','COPYING.MinGW-w64.txt','COPYING.MinGW-w64-runtime.tx
     $files+=Join-Path $licenses $name
 }
 $nl=[Environment]::NewLine
-$text="DJI 4G Desktop | Windows runtime notices"+$nl+"LLVM-MinGW 20261215 x86_64 UCRT"+$nl
+# Ship the attribution list as plain text alongside the unmodified runtime
+# notices. It must remain readable without a browser or repository access.
+$doc=[IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\docs\ACKNOWLEDGMENTS.md'))
+$links=[Collections.Generic.List[string]]::new()
+$renderLink=[Text.RegularExpressions.MatchEvaluator]{
+    param($match)
+    $label=$match.Groups[1].Value
+    $url=$match.Groups[2].Value
+    if(!$url.StartsWith('https://')){return $label}
+    $links.Add($label+$nl+'    '+$url)
+    return "$label [$($links.Count)]"
+}
+$text="DJI 4G Desktop"+$nl+$nl
+foreach($line in ($doc -split '\r?\n')){
+    if($line -match '^\|\s*---' -or $line -match '^\[[^\]]+\]\(\.\./README\.md\)'){continue}
+    $plain=[regex]::Replace($line,'\[([^\]]+)\]\(([^\)]+)\)',$renderLink)
+    $plain=$plain -replace '^#+\s+','' -replace '\*\*|`',''
+    if($plain.StartsWith('|')){
+        $plain=($plain.Trim('|').Trim() -replace '\s*\|\s*',($nl+'    '))+$nl
+    }
+    $text+=$plain+$nl
+}
+if(!$links.Count){throw 'No source references in ACKNOWLEDGMENTS.md.'}
+for($i=0;$i -lt $links.Count;++$i){$text+="[$($i+1)] "+$links[$i]+$nl}
+$text+=$nl+$nl+"DJI 4G Desktop | Windows runtime notices"+$nl+"LLVM-MinGW 20261215 x86_64 UCRT"+$nl
 foreach($file in $files){
     $text+=$nl+"---- "+[IO.Path]::GetFileName($file)+" ----"+$nl+[IO.File]::ReadAllText($file)+$nl
 }
-[IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile),$text,[Text.UTF8Encoding]::new($false))
+[IO.File]::WriteAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputFile),$text,[Text.UTF8Encoding]::new($true))

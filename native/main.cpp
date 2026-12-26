@@ -56,6 +56,19 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
     case wmDone:a.finish(unique_ptr<Job>((Job*)l));return 0;
     case MM_WIM_DATA:case MM_WOM_DONE:a.testEvent(msg,w,l);return 0;
     case WM_TIMER:
+        if(w==9){
+            if(!a.route.preparing()){KillTimer(h,9);return 0;}
+            if(!a.initialized||!IsWindowVisible(h)||IsIconic(h))return 0;
+            auto& view=a.route.download;
+            auto now=view.progress();
+            if(now==view.painted)return 0;
+            view.painted=now;
+            if(a.guide||a.tab==Voice){
+                auto r=a.guide?rc(290,299,478,64):rc(618,149,323,37);
+                InvalidateRect(h,&r,FALSE);
+            }
+            return 0;
+        }
         if(w==8){KillTimer(h,8);a.checkComputer();return 0;}
         if(w==7){a.prepared();return 0;}
         if(w==6){a.routeTimer();return 0;}
@@ -84,6 +97,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
             if(a.routeEpoch==a.deviceEpoch.load()||op==RouteOp::Tools||op==RouteOp::Import)
                 a.routeDone(op,result);
             else{
+                a.route.enableOnceReady=false;
                 a.route.state=-1;a.scheduleRoute(150);
                 if(a.initialized){a.controls();a.redraw();}
             }
@@ -119,7 +133,7 @@ static LRESULT CALLBACK wndProc(HWND h,UINT msg,WPARAM w,LPARAM l){
         if(l==WM_RBUTTONUP)a.trayMenu();
         return 0;
     case WM_DESTROY:
-        KillTimer(h,6);a.route.live=false;a.route.finish();a.sound.reset();a.bridge.reset();a.halt();
+        KillTimer(h,6);a.route.live=false;a.route.cancelSetup();a.route.finish();a.sound.reset();a.bridge.reset();a.halt();
         {MSG m{};while(PeekMessageW(&m,h,wmBench,wmBench,PM_REMOVE))delete (opt::Update*)m.lParam;
         while(PeekMessageW(&m,h,wmCall,wmCall,PM_REMOVE))delete (Call*)m.lParam;
         while(PeekMessageW(&m,h,wmIncoming,wmIncoming,PM_REMOVE))delete (Message*)m.lParam;

@@ -2,32 +2,67 @@
 #include "window.hpp"
 inline W voiceReport(const VoiceBridge& b);
 
+void App::prepareVoice(){
+    if(route.preparing()){
+        route.cancelSetup();voiceControls();guideControls();redraw();return;
+    }
+    if(!route.live||route.running()||route.scheduledStart||modal||testing||quitting||configuring()||
+       currentCall.status>=0||sound.active()||bridge||!hostAudio||!pc.voice()||!ports.usb()||!route.missingPackages())return;
+    // Only a direct click reaches Prepare. Probes, call actions, hotplug and
+    // automatic starts never fetch missing files or grant a new opt-in.
+    route.retries=0;route.probeDue=false;
+    route.enableOnceReady=runRoute(RouteOp::Prepare);
+    if(route.enableOnceReady)note=L"正在准备通话，完成后自动检查模块授权";
+    redraw();
+}
+void App::finishVoiceSetup(int status,const pcsetup::Layout& current){
+    // Consume the user's request once, even if approval cannot be applied.
+    if(!route.enableOnceReady)return;
+    route.enableOnceReady=false;
+    if(!current.matches(pc)||!current.voice()||!ports.usb()){
+        route.state=11;note=L"连接已改变，请在使用引导中重新检查";
+        SetTimer(window,8,100,nullptr);
+        return;
+    }
+    if(status==11){note=L"组件已就绪，请检查此电脑的模块 ADB 授权";return;}
+    if((status==10||status==0)&&currentCall.status<0&&hostAudio&&!testing&&!sound.active()&&
+       !quitting&&!configuring()&&!route.automatic){
+        try{setVoiceAuto(true,false);}catch(const W& error){note=error;}
+    }
+}
+
 void App::scheduleRoute(UINT delay){
     if(!route.live||quitting||route.scheduledStart)return;
+    if(!route.mayProbe()){route.probeDue=false;return;}
     if(route.running()||currentCall.status>=0||testing||sound.active()){
         route.probeDue=true;return;
     }
     route.probeDue=false;
-    SetTimer(window,6,delay,nullptr);
+    if(!SetTimer(window,6,delay,nullptr)){
+        route.enableOnceReady=false;route.inspectOnce=false;route.state=22;
+        if(initialized){guideControls();voiceControls();redraw();}
+    }
 }
 bool App::runRoute(RouteOp op){
     if(!route.live||route.running()||quitting||configuring())return false;
+    if(op==RouteOp::Probe&&!route.mayProbe())return false;
     KillTimer(window,6);route.scheduledStart=false;
     if(op!=RouteOp::Import&&op!=RouteOp::Tools){
         // An earlier probe or a delayed start never authorizes a different
         // module. Do not resolve AT and ADB against different USB parents.
         auto current=pcsetup::inspect();
         if(!current.voice()||!current.matches(pc)){
-            route.state=11;warmUntil=0;
+            route.enableOnceReady=false;route.inspectOnce=false;route.state=11;warmUntil=0;
             if(!current.matches(pc))SetTimer(window,8,100,nullptr);
             if(initialized){voiceControls();guideControls();redraw();}
             return false;
         }
     }
     routeEpoch=deviceEpoch.load();
+    if(op==RouteOp::Probe)route.inspectOnce=false;
     W path=exePath();path.resize(path.find_last_of(L"\\")+1);
     if(!route.launch(window,wmRouteResult,op,path+L"VoiceRoute.ps1")){
-        route.state=22;
+        route.enableOnceReady=false;route.state=22;
         if(initialized){voiceControls();guideControls();redraw();}
         return false;
     }
@@ -36,7 +71,7 @@ bool App::runRoute(RouteOp op){
 }
 void App::routeTimer(){
     KillTimer(window,6);
-    if(quitting||!route.live)return;
+    if(quitting||!route.live||!route.mayProbe())return;
     bool start=route.scheduledStart&&route.needStart();
     route.scheduledStart=false;
     if(currentCall.status>=0||bridge||route.running()||sound.active()||testing||!hostAudio){
@@ -48,7 +83,7 @@ void App::routeTimer(){
     if(!start){
         AudioPorts now;now.find();
         if(!now.usb()||pc.state()!=pcsetup::State::Ready||!pc.adbDriver){
-            route.state=11;
+            route.enableOnceReady=false;route.inspectOnce=false;route.state=11;
             if(initialized){if(!testOpen)findDevices();voiceControls();guideControls();redraw();}
             return;
         }
@@ -60,7 +95,14 @@ void App::routeDone(RouteOp op,int result){
     if(!route.live||quitting)return;
     route.checked=GetTickCount64();
     if(result!=18)route.state=result;
+    if((op==RouteOp::Tools||op==RouteOp::Import)&&result==16)route.inspectOnce=true;
     if(initialized&&!bridge&&!testOpen&&!sound.active())findDevices();
+    if(op==RouteOp::Prepare){
+        if(result!=16||currentCall.status>=0||!hostAudio||testing)route.enableOnceReady=false;
+        if(result!=16)route.probeDue=false;
+        note=result==16?L"通话组件已校验":route.detail();
+    }
+    if(op==RouteOp::Probe&&route.enableOnceReady)finishVoiceSetup(result,pcsetup::inspect());
     if(route.attaching&&currentCall.status==0&&hostAudio&&sameParty(preparingCall,currentCall)){
         // A late idle probe or import finishing during a call cannot authorize a mic.
         if(op!=RouteOp::Renew&&op!=RouteOp::Start&&route.automatic&&
@@ -74,7 +116,7 @@ void App::routeDone(RouteOp op,int result){
             wcscpy_s(data.szInfoTitle,L"DJI 4G · 自动启动语音桥");
             wcscpy_s(data.szInfo,L"即将加载临时音频驱动，可能短暂断网。可在电话页关闭自动启动。");
             voiceToast=true;Shell_NotifyIconW(NIM_MODIFY,&data);
-            SetTimer(window,6,6000,nullptr);
+            if(!SetTimer(window,6,6000,nullptr)){route.scheduledStart=false;route.state=22;}
         }else if(result==16){
             scheduleRoute(150);
         }else if((result==11||result==15||result==14)&&route.retries<2&&op!=RouteOp::Stop){
@@ -88,13 +130,13 @@ void App::routeDone(RouteOp op,int result){
         voiceControls();guideControls();redraw();drain();
     }
 }
-void App::setVoiceAuto(bool on){
+void App::setVoiceAuto(bool on,bool check){
     DWORD value=on;
     ensure(RegSetKeyValueW(HKEY_CURRENT_USER,prefs,L"AutoBridge",REG_DWORD,&value,sizeof value)==ERROR_SUCCESS,
            L"无法保存语音桥偏好");
     route.automatic=on;
-    if(!on){KillTimer(window,6);route.scheduledStart=false;}
-    else{route.retries=0;scheduleRoute(100);}
+    if(!on){KillTimer(window,6);route.scheduledStart=false;route.cancelSetup();route.probeDue=false;}
+    else{route.retries=0;if(check)scheduleRoute(100);}
     note=on?L"已开启自动检测和通话重建":L"已关闭自动启动，现有语音通道不变";
     voiceControls();guideControls();redraw();
 }
@@ -119,7 +161,9 @@ void App::routeAction(int id){
         route.level=v;if(bridge)bridge->gain=v;
         note=L"已设置通话下行增益，系统音量不变";redraw();
     }else if(id==VoiceAuto){
-        setVoiceAuto(!route.automatic);
+        if(!route.automatic&&route.missingPackages()){
+            page(Overview);guideAction(Guide);
+        }else setVoiceAuto(!route.automatic);
     }else if(currentCall.status<0&&!route.running()&&(!busy||quietRefresh)){
         if(id==VoiceReset){
             modal=true;

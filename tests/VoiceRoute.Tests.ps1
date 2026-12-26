@@ -14,6 +14,7 @@ Assert-Voice (!(Get-VoiceState '').Ready) 'No output means not ready'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $root=Join-Path ([IO.Path]::GetTempPath()) ('DJI4G-Test-'+[Guid]::NewGuid().ToString('N'))
 $cache=Join-Path $root 'runtime\v1'
+$downloadRoot=Join-Path $root 'runtime\GitHub'
 $kit=Join-Path $root 'VoiceKit'
 $toolKey='HKCU:\Software\DJI4G-Test-'+[Guid]::NewGuid().ToString('N')
 $apkFolder=Join-Path $root 'mock'
@@ -97,6 +98,117 @@ try{
     try{Resolve-VoiceFiles ''}catch{$failed=$true}
     Assert-Voice $failed 'Incomplete kit accepted'
     'Voice helper state, discovery, offline kit, replacement, signature and integrity checks passed.'
+    # The following tests use fixture ZIPs and a fresh profile. No requests
+    # leave the process, even if an existing SDK is installed on this PC.
+    $withUserInfo='https://{0}@{1}/a'
+    foreach($blocked in 'http://github.com/file','https://github.com.example.org/a',($withUserInfo -f 'github.com','other.test'),
+            ($withUserInfo -f 'user','github.com'),'https://github.com:444/a','file:///tmp/example'){
+        Assert-Voice (!(Test-VoiceSource ([uri]$blocked))) 'Unexpected redirect accepted'
+    }
+    foreach($allowed in 'https://github.com/example','https://release-assets.githubusercontent.com/example',
+            'https://codeload.github.com/example'){
+        Assert-Voice (Test-VoiceSource ([uri]$allowed)) 'GitHub source rejected'
+    }
+    $savedPath=$env:PATH
+    $env:PATH="$env:SystemRoot\System32;$env:SystemRoot"
+    $env:LOCALAPPDATA=$root
+    $kit=Join-Path $root 'MissingKit'
+    $script:requests=@()
+    $script:problem=''
+    function Find-VoiceApk {}
+    function New-ExampleBytes([string]$key){
+        $name=$key.Split('/')[-1]
+        if($manifest.Contains($name)){return [Text.Encoding]::UTF8.GetBytes('Offline simulation '+$name)}
+        return [Text.Encoding]::UTF8.GetBytes('Example file '+$key)
+    }
+    foreach($pins in $adbRelease,$voiceNotices){
+        foreach($key in @($pins.Keys)){
+            $algo=[Security.Cryptography.SHA256]::Create()
+            try{$pins[$key]=[BitConverter]::ToString($algo.ComputeHash([byte[]](New-ExampleBytes $key))).Replace('-','')}
+            finally{$algo.Dispose()}
+        }
+    }
+    function Receive-VoiceArchive($Plan,[string]$Output){
+        $script:requests+=$Plan.Folder
+        $script:code=24
+        if($script:problem -eq 'offline'){throw 'offline'}
+        if($script:problem -eq 'interrupt'){
+            [IO.File]::WriteAllText($Output,'incomplete')
+            throw 'interrupted'
+        }
+        if($script:problem -eq 'cancel'){
+            $script:progressView.Write(4,[int]1)
+            Assert-VoiceTransfer
+        }
+        $zip=[IO.Compression.ZipFile]::Open($Output,'Create')
+        try{
+            $first=@($Plan.Files.Keys)[0]
+            foreach($key in $Plan.Files.Keys){
+                if($key -eq $first -and $script:problem -eq 'omit'){continue}
+                $entry=$zip.CreateEntry($Plan.Prefix+$key)
+                $data=[byte[]](New-ExampleBytes $key)
+                if($key -eq $first -and $script:problem -eq 'changed'){$data[0]=1}
+                $stream=$entry.Open()
+                try{$stream.Write($data,0,$data.Length)}finally{$stream.Dispose()}
+            }
+            if($script:problem -eq 'duplicate'){$null=$zip.CreateEntry($Plan.Prefix+$first)}
+            $null=$zip.CreateEntry($Plan.Prefix+'../../outside.txt')
+            $null=$zip.CreateEntry($Plan.Prefix+'unused.exe')
+        }finally{$zip.Dispose()}
+        if($script:problem -ne 'archive'){$Plan.Archive=(Get-FileHash -LiteralPath $Output).Hash}
+    }
+    try{
+        $Action='Probe'
+        $failed=$false
+        try{$null=Invoke-VoiceRoute}catch{$failed=$true}
+        Assert-Voice ($failed -and $script:code -eq 19 -and !$script:requests.Count) 'Probe downloaded or invoked a tool'
+        Assert-Voice (!(Test-Path -LiteralPath $downloadRoot)) 'Probe created an online cache'
+        $Action='Prepare'
+        $DownloadId=[Guid]::NewGuid().ToString('N')
+        $shared=[IO.MemoryMappedFiles.MemoryMappedFile]::CreateNew("Local\DJI4G.Voice.$DownloadId",8)
+        $view=$shared.CreateViewAccessor(0,8)
+        try{
+            foreach($problemName in 'offline','interrupt','cancel','archive','omit','duplicate','changed'){
+                $script:problem=$problemName
+                $expected=if($problemName -in 'offline','interrupt'){24}elseif($problemName -eq 'cancel'){27}else{25}
+                $view.Write(4,[int]0)
+                $failed=$false
+                try{$null=Invoke-VoiceRoute}catch{$failed=$true}
+                Assert-Voice ($failed -and $script:code -eq $expected) "Bad failure handling for $problemName"
+                Assert-Voice (@(Get-ChildItem -LiteralPath $downloadRoot -Force).Count -eq 0) 'Failed setup left a partial package'
+            }
+            $script:problem=''
+            $script:requests=@()
+            $null=Invoke-VoiceRoute
+            Assert-Voice ($script:code -eq 16 -and $view.ReadInt32(0) -eq 500) 'Prepare did not signal completion'
+            Assert-Voice (($script:requests -join ',') -eq 'adb-37.0.4,mavo-0443dfda') 'Missing files were not fetched on first use'
+            Assert-Voice ((Get-ChildItem -LiteralPath $downloadRoot -Recurse -File).Count -eq 11) 'ZIP entry outside whitelist'
+            Assert-Voice (!(Test-Path -LiteralPath (Join-Path $root 'outside.txt'))) 'Archive entry escaped cache'
+            $script:requests=@()
+            $null=Invoke-VoiceRoute
+            Assert-Voice (!$script:requests.Count) 'Prepared system went online again'
+            $adbFolder=Get-VoicePackageFolder Adb
+            $voiceFolder=Get-VoicePackageFolder Voice
+            Assert-Voice ((Resolve-VoiceAdb) -eq (Join-Path $adbFolder 'adb.exe')) 'Downloaded ADB not found'
+            Assert-Voice ($script:runtimePath -eq $voiceFolder) 'Downloaded voice files not found'
+            [IO.File]::AppendAllText((Join-Path $voiceFolder $files[0]),'modified')
+            Assert-Voice (!(Get-VoicePackageFolder Voice)) 'Modified managed voice component accepted'
+            $script:problem='changed'
+            $failed=$false
+            try{$null=Invoke-VoiceRoute}catch{$failed=$true}
+            Assert-Voice ($failed -and $script:code -eq 25 -and (Get-VoicePackageFolder Adb) -eq $adbFolder) 'Bad update damaged ADB'
+            $script:requests=@()
+            $script:problem=''
+            $null=Invoke-VoiceRoute
+            Assert-Voice (($script:requests -join ',') -eq 'mavo-0443dfda') 'Good ADB unnecessarily replaced'
+            $script:requests=@()
+            [IO.File]::Delete((Join-Path $adbFolder 'AdbWinUsbApi.dll'))
+            $null=Invoke-VoiceRoute
+            Assert-Voice (($script:requests -join ',') -eq 'adb-37.0.4') 'Good voice files unnecessarily replaced'
+            Assert-Voice (@(Get-ChildItem -LiteralPath $downloadRoot).Count -eq 2) 'Unexpected temporary directories'
+        }finally{$view.Dispose();$shared.Dispose()}
+    }finally{$env:PATH=$savedPath;$env:LOCALAPPDATA=$previous}
+    'On-demand setup, redirects, failed transfers, cancellation, archive validation, cache reuse and repairs passed.'
 }finally{
     # Only this newly created GUID directory under the system temp folder belongs to the test.
     $actual=[IO.Path]::GetFullPath($root)

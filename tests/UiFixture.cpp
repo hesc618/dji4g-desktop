@@ -20,7 +20,7 @@ static LRESULT CALLBACK fixture(HWND h,UINT m,WPARAM w,LPARAM l){
     }
     if(m==WM_CLOSE){DestroyWindow(h);return 0;}
     if(m==WM_DESTROY){PostQuitMessage(0);return 0;}
-    if(m==WM_COMMAND&&w!=Guide&&w!=RouteHelp&&w!=Overview&&w!=Options&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
+    if(m==WM_COMMAND&&w!=Credits&&w!=Guide&&w!=RouteHelp&&w!=Overview&&w!=Options&&w!=Batch&&w!=MarkAll&&w!=People&&w!=Priority&&w!=DeviceTests&&w!=Optimize&&w!=LiveGraph&&w!=Leader&&w!=Sms&&w!=Compose&&w!=Voice&&w!=Diagnostics&&w!=Air&&w!=Network)return 0;
     if(m==WM_COMMAND&&w==DeviceTests){
         auto& a=*reinterpret_cast<App*>(GetWindowLongPtrW(h,GWLP_USERDATA));
         if(!a.testOpen){
@@ -93,7 +93,8 @@ int main(){
     a.items[Mic]=a.items[TestIn]=a.ports.micNames={L"麦克风阵列  ·  内置音频"};
     a.items[Speaker]=a.items[TestOut]=a.ports.playNames={L"扬声器  ·  内置音频"};
     for(int id:{Mic,Speaker,TestIn,TestOut})a.select(id,0);
-    a.route.state=0;a.set(CallNum,L"");a.note=L"界面预览   ·   使用模拟数据";
+    a.route.automatic=GetEnvironmentVariableW(L"DJI4G_PREVIEW_FIRST_USE",nullptr,0)==0;
+    a.route.state=a.route.automatic?0:-1;a.set(CallNum,L"");a.note=L"界面预览   ·   使用模拟数据";
     for(int i=0;i<60;++i)a.rates.hist.emplace_back(950000*(1.6+cos(.18*i))*(1.12+.22*sin(1.8*i)),300000*(1.3+sin(.35*i)));
     a.rates.rx=700000000;a.rates.tx=82000000;
     puts("Synthetic preview ready");

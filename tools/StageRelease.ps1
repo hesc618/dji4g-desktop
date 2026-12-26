@@ -56,6 +56,11 @@ Assert-ReleaseMatch "$payload\File\VoiceRoute" "$project\tools\VoiceRoute.ps1"
 Assert-ReleaseMatch "$payload\File\License" "$project\LICENSE"
 & "$project\tools\Write-Notices.ps1" -OutputFile "$work\expected-notices.txt" -DevRoot $DevRoot
 Assert-ReleaseMatch "$payload\File\Notices" "$work\expected-notices.txt"
+$notices=[IO.File]::ReadAllText("$payload\File\Notices")
+$credits=[IO.File]::ReadAllText("$project\docs\ACKNOWLEDGMENTS.md")
+foreach($source in [regex]::Matches($credits,'\]\((https://[^)]+)\)')){
+    if(!$notices.Contains($source.Groups[1].Value)){throw 'Source URL missing from the installed notices.'}
+}
 Assert-ReleaseMatch "$payload\Icon\Client.ico" "$project\native\client.ico"
 Assert-ReleaseMatch $copy $msi
 $sha=(Get-FileHash -LiteralPath $copy -Algorithm SHA256).Hash

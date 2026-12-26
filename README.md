@@ -4,6 +4,8 @@
 
 **[下载 Windows x64 安装包](https://github.com/hesc618/dji4g-desktop/releases/latest/download/DJI4G-Setup.msi)**　·　[校验文件](https://github.com/hesc618/dji4g-desktop/releases/latest/download/SHA256SUMS.txt)　·　[版本说明](https://github.com/hesc618/dji4g-desktop/releases/latest)　·　[更新记录](CHANGELOG.md)
 
+> 当前源码为 2.7.0，尚未发布。上面的链接指向已发布的 2.6.0，访问时需要仓库权限。若要体验下文的「一键启用通话」，请使用 2.7.0 本地安装包或[从源码构建](#从源码构建)。
+
 ![设备概览，展示模块状态、实时网速及四项信号指标](docs/images/overview.png)
 
 > 所有截图均由客户端使用模拟数据绘制。图中的地址、信号和速度只用于展示界面。
@@ -12,7 +14,7 @@
 
 1. **安装。** 下载 `DJI4G-Setup.msi`，双击安装到当前 Windows 账户。升级前请先结束通话和测速、保存草稿，右键托盘图标选择「退出」。安装包未签名，可用 `Get-FileHash .\DJI4G-Setup.msi -Algorithm SHA256` 与校验文件核对。
 2. **连接。** 用能传输数据的 USB 线接好一台模块，从开始菜单打开「DJI 4G」。如果提示「配置这台电脑」，先准备备用网络，点击后按 Windows 提示确认。此步骤只为匹配的空闲管理口安装系统自带驱动，可能短暂重连。
-3. **开始使用。** 看到「已连接」就可以进入设备概览。只看网络或收发短信，无需安装 Android 工具、导入 APK 或启用通话。之后可从「设备概览 → 使用引导」回来。
+3. **开始使用。** 看到「已连接」就可以进入设备概览。只看网络或收发短信，无需准备通话组件。之后可从「设备概览 → 使用引导」回来。
 
 ![首次使用引导，连接模块后可以跳过两个通话步骤](docs/images/guide.png)
 
@@ -40,11 +42,13 @@
 
 ## 用电脑接打电话
 
-需要支持通话的 SIM 和运营商服务、模块 USB 声卡，以及已启用且在本机获得授权的 ADB 接口。公开安装包不附带第三方语音组件，也不负责解锁设备。
+**默认不下载通话组件。** 安装、打开电话页、接收来电提醒和本机录放测试都不会触发下载。2.7.0 起，首次需要电脑通话音频时，点「使用引导」或「电话」里的 **一键启用通话** 即可。
 
-- 在「使用引导」按提示选择 [Android 官方平台工具](https://developer.android.com/tools/releases/platform-tools)中的 `adb.exe`。已安装的工具会自动检测。准备自己有权使用的兼容 `DJI4G-TOOL.apk`，下载目录也支持 `.apk.1`。文件名相同不代表兼容，助手会按[组件清单](tools/VoiceRoute.ps1)核对内容并在本机缓存三个文件。
-- 点击「开启自动连接」，再到「电话」选择麦克风和扬声器。用「设备测试」播放测试音或录制 5 秒再回放。测试不拨号，录音离开测试页即清除。
-- 平时无需打开「高级设置」。听不到声音时可在这里查看音频诊断、调节对方音量或重建连接。详见[语音排查](docs/PROJECT.md#听不到声音时)。
+1. 准备支持通话的 SIM 卡和运营商服务。模块需有 USB 声卡，以及已在这台电脑上授权的 ADB 接口。启用音频前建议先备好其他网络，启动语音可能短暂断网。
+2. 点击后，助手先用本机已有的工具、缓存或兼容 APK。缺少文件时才从 [scrcpy 的 Windows 发布包](https://github.com/Genymobile/scrcpy/releases/tag/v5.2)和 [MaVo 固定版本](https://github.com/moluncn/mavo/tree/0443dfdaf8aec086fd76ba2ee9152fd908114524/Resources/ModuleVoice)下载，全部缺少时约 13.1 MiB。可以取消或重试。校验通过并确认模块授权后才开启自动连接。
+3. 看到「已就绪」后选择麦克风和扬声器，用「设备测试」播放测试音或录制 5 秒再回放。测试不拨号，录音离开测试页即清除。
+
+无法访问 GitHub 时，可在「使用引导 → 手动配置」选择已有的官方 `adb.exe` 和兼容 APK。已有外部语音通道时也可使用「电话 → 高级设置」选择外部应用接管。仅安装 ADB 不会获得设备授权。详见[通话方案和排查](docs/PROJECT.md#电话与语音)。
 
 ![电话页，左侧拨号，右侧选择麦克风和扬声器](docs/images/phone.png)
 
@@ -60,5 +64,11 @@
 ```
 
 [项目介绍](docs/PROJECT.md) · [开发接手指南](docs/HANDOVER.md) · [参与贡献](CONTRIBUTING.md) · [安全与隐私](SECURITY.md) · [审计记录](docs/AUDIT.md)
+
+## 参考与致谢
+
+感谢 [moluncn / MaVo](https://github.com/moluncn/mavo) 提供模块端语音组件，感谢 [Genymobile / scrcpy](https://github.com/Genymobile/scrcpy) 和 Android 团队提供 Windows 连接工具。感谢 [kenneth-mid / CellBridge](https://github.com/kenneth-mid/CellBridge-for-b)、[SheldonJoO / DJiPhone Kit](https://github.com/SheldonJoO/DJiPhone-Kit) 分享音频路由和通话检查经验，也感谢 DJI4G-TOOL 作者提供的项目线索。
+
+[完整作者、参考仓库及许可说明](docs/ACKNOWLEDGMENTS.md) · 在「偏好设置 → 参考与致谢 → 完整来源与许可」也能离线查看。
 
 本项目按作者指定署名为 **纯 AI（GPT6.3 Astra）实现**，自有代码采用 [MIT 许可](LICENSE)。这是独立社区项目，与 DJI、移远无隶属关系。外部工具、驱动及研究成果的来源和许可独立于本项目。

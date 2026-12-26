@@ -1,8 +1,9 @@
 ﻿# Requires an already authorized QDC507. No change to USB composition or persistent radio settings.
 [CmdletBinding()]
 param(
-    [ValidateSet('Status','Probe','Start','Renew','Stop','Cache','Import','Tools')][string]$Action='Status',
-    [string]$Apk,[int]$Transport=0,[switch]$Interactive,[switch]$Client
+    [ValidateSet('Status','Probe','Start','Renew','Stop','Cache','Import','Tools','Prepare')][string]$Action='Status',
+    [string]$Apk,[int]$Transport=0,[switch]$Interactive,[switch]$Client,
+    [ValidatePattern('^[a-fA-F0-9]{32}$')][string]$DownloadId
 )
 $ErrorActionPreference='Stop'
 # Win32 can inherit PowerShell 7's module search order. Use this host's
@@ -24,6 +25,43 @@ $manifest=[ordered]@{
     'qdc507_voice.ko'='ED3821682D5309969A01C764192C83FEFF9669C61EF237C69475CD1619CF296C'
     'mavo-pcm-bridge.armv7'='88D47C15E61D1428A59C821FED804C2E6490E82859A085062F21966B58D167FC'
 }
+# Only Prepare may go online. Both download plans, archive entries and hashes
+# are local constants. Never fetch a remote manifest or use "latest".
+$downloadRoot=Join-Path $env:LOCALAPPDATA 'DJI4G\VoiceRuntime\GitHub'
+$adbRelease=[ordered]@{
+    'adb.exe'='850DE62FF164027A78F23F4FF3E38B1C0B697D84B3271E72F27C345AAC02BB5A'
+    'AdbWinApi.dll'='440711D973A1BEC0AA50BA6CC9092C6B20FCC9CABBD96774630EF1EAA3F93E9F'
+    'AdbWinUsbApi.dll'='FBDD4B8E9646DF7C8BFBEFAE742727FEB0EC23A364C33885DE62DAB86AF902A5'
+    'LICENSE.txt'='01C12035BF35AF37241298DC7AD538EB2A07E5C940437BC6876FEEAA9D1951D0'
+}
+$mavoRevision='0443dfdaf8aec086fd76ba2ee9152fd908114524'
+$voiceNotices=[ordered]@{
+    'LICENSE'='70C3764904C2032C3F420A610EDC47CB7408CE2BBE1A70B34490AF62575B9BFB'
+    'THIRD_PARTY_NOTICES.md'='E205FA7E06BA1DC86F27C7FCF9DD16DA16ED8B2C5C72EE687CB5025870D655CD'
+    'Resources/ModuleVoice/COPYING-GPL-2.0'='AF8067302947C01FD9EEE72BEFA54C7E3EF8A48FECDE7FD71277F2290B2BF0F7'
+    'Resources/ModuleVoice/MODULE-REPORT.md'='FB9D58336BCFDAD8938D7833C113A815C2153D9A04564EB73CDDABEA737F8BE2'
+}
+$script:progressView=$null
+$script:downloadClock=$null
+function Get-VoicePackage([ValidateSet('Adb','Voice')][string]$Type){
+    if($Type -eq 'Adb'){
+        return @{
+            Url='https://github.com/Genymobile/scrcpy/releases/download/v5.2/scrcpy-win64-v5.2.zip'
+            Archive='F5F70ED1F7FA09577F1B6D79743623BFD52F325C5E4D3C37EEC6771D8234E0FA'
+            Prefix='scrcpy-win64-v5.2/';Files=$adbRelease;Folder='adb-37.0.4'
+            Phase=100;Size=11573683;Limit=16MB;EntryLimit=10MB
+        }
+    }
+    # Codeload may recompress archives. Pin the commit and each extracted file.
+    $files=[ordered]@{}
+    foreach($name in $manifest.Keys){$files["Resources/ModuleVoice/$name"]=$manifest[$name]}
+    foreach($name in $voiceNotices.Keys){$files[$name]=$voiceNotices[$name]}
+    return @{
+        Url="https://codeload.github.com/moluncn/mavo/zip/$mavoRevision"
+        Archive='';Prefix="mavo-$mavoRevision/";Files=$files;Folder='mavo-0443dfda'
+        Phase=300;Size=2194198;Limit=4MB;EntryLimit=2MB
+    }
+}
 
 function Test-FileSet([string]$Folder,$Digests,[long]$Limit){
     foreach($name in $Digests.Keys){
@@ -41,6 +79,20 @@ function Test-FileSet([string]$Folder,$Digests,[long]$Limit){
 }
 function Test-VoiceFiles([string]$Folder){
     Test-FileSet $Folder $manifest 2000000
+}
+function Test-VoicePackage($Plan,[string]$Folder){
+    if(![IO.Directory]::Exists($Folder)){return $false}
+    try{
+        $names=[ordered]@{}
+        foreach($entry in $Plan.Files.Keys){$names[$entry.Split('/')[-1]]=$Plan.Files[$entry]}
+        if([IO.Directory]::GetFileSystemEntries($Folder).Length -ne $names.Count){return $false}
+        return Test-FileSet $Folder $names $Plan.EntryLimit
+    }catch{return $false}
+}
+function Get-VoicePackageFolder([string]$Type){
+    $plan=Get-VoicePackage $Type
+    $path=Join-Path $downloadRoot $plan.Folder
+    if(Test-VoicePackage $plan $path){return $path}
 }
 function Test-PlatformTools([string]$Folder,[switch]$PinnedOnly){
     if(!$Folder -or $Folder -notmatch '^[A-Za-z]:\\'){return $false}
@@ -63,6 +115,8 @@ function Resolve-VoiceAdb {
         if(Test-PlatformTools $folder){return (Join-Path $folder 'adb.exe')}
     }
     if(Test-PlatformTools $kit -PinnedOnly){return (Join-Path $kit 'adb.exe')}
+    $managed=Get-VoicePackageFolder Adb
+    if($managed){return (Join-Path $managed 'adb.exe')}
     $cmd=Get-Command adb.exe -CommandType Application -ErrorAction SilentlyContinue
     if($cmd -and (Test-PlatformTools (Split-Path -Parent $cmd.Source))){return $cmd.Source}
     throw '没有找到有效的 Android SDK Platform-Tools。请从使用引导选择官方 adb.exe。'
@@ -133,10 +187,212 @@ function Resolve-VoiceFiles([string]$Source){
     if($Source){Import-VoiceFiles $Source;return}
     if(Test-VoiceFiles $kit){$script:runtimePath=$kit;return}
     if(Test-VoiceFiles $cache){return}
+    $managed=Get-VoicePackageFolder Voice
+    if($managed){$script:runtimePath=$managed;return}
     foreach($candidate in @(Find-VoiceApk)){
         try{Import-VoiceFiles $candidate;return}catch{Write-Verbose '跳过不兼容的 APK'}
     }
-    throw '未找到校验通过的语音组件。请在使用引导中选择「导入本地 APK」。'
+    throw '缺少语音组件。请在使用引导中选择「一键启用通话」。'
+}
+function Assert-VoiceTransfer {
+    if($script:progressView -and $script:progressView.ReadInt32(4) -ne 0){
+        $script:code=27
+        throw '已取消准备通话。'
+    }
+    if($script:downloadClock -and $script:downloadClock.Elapsed.TotalSeconds -gt 180){
+        $script:code=24
+        throw '连接 GitHub 超时。'
+    }
+}
+function Set-VoiceProgress([int]$Value){
+    Assert-VoiceTransfer
+    if($script:progressView){$script:progressView.Write(0,$Value)}
+}
+function Test-VoiceSource([Uri]$Address){
+    return $Address.IsAbsoluteUri -and $Address.Scheme -eq 'https' -and
+        $Address.IsDefaultPort -and !$Address.UserInfo -and
+        $Address.Host -in @('github.com','codeload.github.com','release-assets.githubusercontent.com','objects.githubusercontent.com')
+}
+function Wait-VoiceTransfer($Task){
+    while(!$Task.Wait(200)){Assert-VoiceTransfer}
+    Assert-VoiceTransfer
+    return $Task.GetAwaiter().GetResult()
+}
+function Receive-VoiceArchive($Plan,[string]$Output){
+    $script:code=24
+    [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12
+    [Uri]$url=$Plan.Url
+    # Do not pass any credentials or report back local device information.
+    for($redirects=0;$redirects -lt 5;++$redirects){
+        Assert-VoiceTransfer
+        if(!(Test-VoiceSource $url)){throw '下载地址不属于允许的 GitHub 服务。'}
+        $request=[Net.HttpWebRequest]::CreateHttp($url)
+        $request.UserAgent='DJI4G-Desktop'
+        $request.AllowAutoRedirect=$false
+        $request.UseDefaultCredentials=$false
+        $request.ReadWriteTimeout=20000
+        $request.Timeout=20000
+        $response=$null
+        try{
+            $response=Wait-VoiceTransfer ($request.GetResponseAsync())
+            if([int]$response.StatusCode -in 301,302,303,307,308){
+                $next=$response.Headers['Location']
+                if(!$next){throw '无效的 GitHub 重定向。'}
+                $url=[Uri]::new($url,$next)
+                continue
+            }
+            if([int]$response.StatusCode -ne 200){throw '无法从 GitHub 下载组件。'}
+            $length=$response.ContentLength
+            if($length -gt $Plan.Limit -or $length -eq 0){
+                $script:code=25
+                throw '下载文件大小不符合预期。'
+            }
+            $stream=$response.GetResponseStream()
+            try{
+                $script:code=26
+                $file=[IO.File]::Open($Output,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                try{
+                    $bytes=New-Object byte[] 65536
+                    $total=0
+                    $expected=if($length -gt 0){$length}else{$Plan.Size}
+                    while($true){
+                        $script:code=24
+                        $n=Wait-VoiceTransfer ($stream.ReadAsync($bytes,0,$bytes.Length))
+                        if(!$n){break}
+                        $total+=$n
+                        if($total -gt $Plan.Limit){$script:code=25;throw '文件超过下载上限。'}
+                        $script:code=26
+                        $file.Write($bytes,0,$n)
+                        Set-VoiceProgress ($Plan.Phase+[Math]::Min(99,[int](100*$total/$expected)))
+                    }
+                    if(!$total -or ($length -ge 0 -and $length -ne $total)){throw '下载中断。'}
+                }finally{$file.Dispose()}
+            }finally{$stream.Dispose()}
+            return
+        }finally{
+            $request.Abort()
+            if($response){$response.Dispose()}
+        }
+    }
+    throw 'GitHub 重定向过多。'
+}
+function Expand-VoiceArchive($Plan,[string]$Archive,[string]$Folder){
+    $script:code=25
+    $file=Get-Item -LiteralPath $Archive
+    if(!$file.Length -or $file.Length -gt $Plan.Limit){throw '无效的压缩包大小。'}
+    if($Plan.Archive -and !(Test-FileSet $file.DirectoryName @{$file.Name=$Plan.Archive} $Plan.Limit)){
+        throw '连接工具压缩包校验失败。'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip=[IO.Compression.ZipFile]::OpenRead($Archive)
+    try{
+        $chosen=@{}
+        foreach($entry in $zip.Entries){
+            if(!$entry.FullName.StartsWith($Plan.Prefix,[StringComparison]::Ordinal)){continue}
+            $key=$entry.FullName.Substring($Plan.Prefix.Length)
+            if($key -cnotin $Plan.Files.Keys){continue}
+            if($chosen.ContainsKey($key) -or $entry.Length -le 0 -or $entry.Length -gt $Plan.EntryLimit){
+                throw '组件重复或大小不符。'
+            }
+            $chosen[$key]=$entry
+        }
+        if($chosen.Count -ne $Plan.Files.Count){throw '缺少所需文件。'}
+        foreach($key in $Plan.Files.Keys){
+            Assert-VoiceTransfer
+            # Paths come only from our fixed manifest. Never expand the archive tree.
+            $name=$key.Split('/')[-1]
+            if($name -notmatch '^[A-Za-z0-9_-][A-Za-z0-9_.-]+$'){throw '无效组件名。'}
+            $inputStream=$chosen[$key].Open()
+            try{
+                $dest=[IO.File]::Open((Join-Path $Folder $name),[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+                try{
+                    $buf=New-Object byte[] 65536
+                    while(($n=$inputStream.Read($buf,0,$buf.Length)) -gt 0){
+                        if($dest.Length+$n -gt $Plan.EntryLimit){throw '组件超过大小限制。'}
+                        $dest.Write($buf,0,$n)
+                    }
+                }finally{$dest.Dispose()}
+            }finally{$inputStream.Dispose()}
+        }
+    }finally{$zip.Dispose()}
+    if(!(Test-VoicePackage $Plan $Folder)){throw '下载文件未通过校验。'}
+}
+function Clear-VoiceStage($Plan,[string]$Folder){
+    if(![IO.Directory]::Exists($Folder)){return}
+    $p=[IO.Path]::GetFullPath($Folder)
+    if([IO.Path]::GetDirectoryName($p) -ne [IO.Path]::GetFullPath($downloadRoot) -or
+       [IO.Path]::GetFileName($p) -notmatch '^(incoming|previous)-[a-f0-9]{32}$' -or
+       ([IO.File]::GetAttributes($p) -band [IO.FileAttributes]::ReparsePoint)){return}
+    $allowed=@($Plan.Files.Keys|ForEach-Object {$_.Split('/')[-1]})
+    $list=[IO.Directory]::GetFileSystemEntries($p)
+    foreach($path in $list){
+        if([IO.Path]::GetFileName($path) -cnotin $allowed -or
+           ([IO.File]::GetAttributes($path) -band ([IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint))){return}
+    }
+    foreach($path in $list){[IO.File]::Delete($path)}
+    [IO.Directory]::Delete($p)
+}
+function Install-VoicePackage([string]$Type){
+    $plan=Get-VoicePackage $Type
+    $script:code=26
+    $target=Join-Path $downloadRoot $plan.Folder
+    if(Test-VoicePackage $plan $target){return}
+    $id=[Guid]::NewGuid().ToString('N')
+    $stage=Join-Path $downloadRoot "incoming-$id"
+    $old=Join-Path $downloadRoot "previous-$id"
+    $archive=Join-Path $downloadRoot "$id.zip"
+    $null=[IO.Directory]::CreateDirectory($stage)
+    try{
+        Set-VoiceProgress $plan.Phase
+        Receive-VoiceArchive $plan $archive
+        Set-VoiceProgress ($plan.Phase+100)
+        Expand-VoiceArchive $plan $archive $stage
+        Assert-VoiceTransfer
+        $script:code=26
+        if([IO.Directory]::Exists($target)){
+            if(Test-VoicePackage $plan $target){return}
+            [IO.Directory]::Move($target,$old)
+        }
+        try{
+            [IO.Directory]::Move($stage,$target)
+            if(!(Test-VoicePackage $plan $target)){throw '缓存复核失败。'}
+        }catch{
+            if([IO.Directory]::Exists($target) -and ![IO.Directory]::Exists($stage)){[IO.Directory]::Move($target,$stage)}
+            if([IO.Directory]::Exists($old) -and ![IO.Directory]::Exists($target)){[IO.Directory]::Move($old,$target)}
+            throw
+        }
+        Clear-VoiceStage $plan $old
+    }finally{
+        if([IO.File]::Exists($archive)){[IO.File]::Delete($archive)}
+        Clear-VoiceStage $plan $stage
+    }
+}
+function Initialize-VoicePackages {
+    # Cache only. No adb calls, USB changes, registry opt-in or module writes here.
+    $map=$null
+    $script:downloadClock=[Diagnostics.Stopwatch]::StartNew()
+    $script:code=26
+    try{
+        if($DownloadId){
+            $map=[IO.MemoryMappedFiles.MemoryMappedFile]::OpenExisting("Local\DJI4G.Voice.$DownloadId")
+            $script:progressView=$map.CreateViewAccessor(0,8)
+        }
+        Set-VoiceProgress 1
+        try{$null=Resolve-VoiceAdb}catch{Install-VoicePackage Adb}
+        Assert-VoiceTransfer
+        try{Resolve-VoiceFiles ''}catch{Install-VoicePackage Voice}
+        Set-VoiceProgress 500
+        $script:code=25
+        $null=Resolve-VoiceAdb
+        Resolve-VoiceFiles ''
+        Assert-VoiceTransfer
+        $script:code=16
+        return '通话组件已就绪。'
+    }finally{
+        if($script:progressView){$script:progressView.Dispose();$script:progressView=$null}
+        if($map){$map.Dispose()}
+        $script:downloadClock=$null
+    }
 }
 function Select-VoiceApk {
     Add-Type -AssemblyName System.Windows.Forms
@@ -169,6 +425,7 @@ function Format-VoiceStatus([string]$Details){
     $summary+[Environment]::NewLine+[Environment]::NewLine+$Details.Trim()
 }
 function Invoke-VoiceRoute {
+    if($Action -eq 'Prepare'){return Initialize-VoicePackages}
     if($Action -eq 'Tools'){
         $script:code=23
         if(!(Select-VoiceTools)){$script:code=18;return '已取消'}

@@ -20,7 +20,7 @@ constexpr UINT wmTray=WM_APP+1,wmDone=WM_APP+2,wmShow=WM_APP+3,wmHide=WM_APP+4,w
 constexpr wchar_t appClass[]=L"DJI4G.Client.2";
 constexpr wchar_t prefs[]=L"Software\\DJI4G\\Desktop";
 enum Id{Overview=100,Sms,Network,Options,Refresh,Export,LoadRead,LoadAll,Messages,Detail,Phone,Body,Send,Mode,SetMode,Cid,Apn,SetApn,Launch,Auto,OpenFolder,ExitApp,Clear,Air,Diagnostics,PickCell,Freq,Pci,LockFreq,LockCell,Unlock,ApplyBands,ResetBands,SelectNone,SelectAll,Watch,TestToast,Reconnect,RestoreMode,CopyReport,Snapshot,Compose,CopyText,Reply,OwnNumber,AutoBody,Voice,CallNum,Dial,Answer,Hang,Mute,Mic,Speaker,Route,AudioCheck,AttachAudio,Pad=170,Optimize=200,LiveGraph,Leader,Mark,ClearMarks,Scope,Repeats,Begin,CancelTest,RestoreTest,Previous,Next,SaveResults,FieldReport,MessageStore=220,RemoveSms,Batch,MarkAll,SaveSender,DeviceTests=230,TestIn,TestOut,MeterStart,ClipStart,TestBeep,AudioSettings,ClearClip,PlayClip,TestStop,RescanAudio,People=245,Directory,Recents,Lookup,Persons,PersonName,PersonPhone,NewPerson,SavePerson,DeletePerson,ToDial,ToSms,ForgetCalls,FromDial,BookSms,Priority=265,AddBands,AddFreq,AddCell,Queue,RaiseAim,LowerAim,DropAim,RunPlan,UndoPlan,RouteHelp,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop,
-        Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,FirstBand=300};
+        Guide,GuideDone,GuideUsb,GuidePhone,GuideTest,GuideTools,VoiceGuide,Credits,SourceLinks,FirstBand=300};
 inline bool picker(int id){
     switch(id){
         case VoiceGain:case Route:case Mode:case Cid:case PickCell:case Mic:case Speaker:
@@ -28,7 +28,7 @@ inline bool picker(int id){
         default:return false;
     }
 }
-inline bool hasMenu(int id){return picker(id)||id==RemoveSms;}
+inline bool hasMenu(int id){return picker(id)||id==RemoveSms||id==GuideTools;}
 enum class Task{Read,ReadOnlySms,AllSms,DeleteSms,Submit,Radio,ChangeApn,Band,CellLock,Reconnect,Sample,Speed,ObservePlan,ResumePlan,ClearRecord,DialCall,AnswerCall,DropCall,Tone,CallCheck,UseAudio};
 struct Job{
     Task kind=Task::Read;
@@ -276,8 +276,11 @@ struct App{
     void routeTimer();
     void routeDone(RouteOp op,int result);
     bool voiceAdvanced=false;
+    bool credits=false;
     void routeAction(int id);
-    void setVoiceAuto(bool on);
+    void setVoiceAuto(bool on,bool check=true);
+    void prepareVoice();
+    void finishVoiceSetup(int status,const pcsetup::Layout& current);
     void connectSound(bool prepared);
     void retrySound(int reason);
     void releaseSound(bool remember);
@@ -376,7 +379,7 @@ struct App{
         RECT r{};GetWindowRect(ctl.at(id),&r);
         TPMPARAMS params{sizeof params,r};
         modal=true;
-        bool right=id==RemoveSms;
+        bool right=id==RemoveSms||id==GuideTools;
         auto choice=TrackPopupMenuEx(menu,TPM_RETURNCMD|TPM_NONOTIFY|TPM_WORKAREA|(right?TPM_RIGHTALIGN:TPM_LEFTALIGN),
                                      right?r.right:r.left,r.bottom,window,&params);
         DestroyMenu(menu);modal=false;
@@ -449,6 +452,8 @@ struct App{
         button(Auto,L"自动读取",799,230,138);
         button(OpenFolder,L"打开备份目录",773,374,164);
         button(ExitApp,L"退出程序",810,508,127);
+        button(Credits,L"参考与致谢",631,508,153);
+        button(SourceLinks,L"完整来源与许可",801,508,139);
         button(SelectNone,L"清空",733,116,90,32);
         button(SelectAll,L"全选",838,116,100,32);
         button(ApplyBands,L"应用频段",814,277,124);
@@ -474,6 +479,10 @@ struct App{
     }
     void radioControls();
     void controls(){
+        visible(Credits,tab==Options);
+        visible(SourceLinks,tab==Options&&credits);
+        set(Credits,credits?L"返回偏好设置":L"参考与致谢");
+        for(int id:{Launch,Auto,OpenFolder,ExitApp})visible(id,tab==Options&&!credits);
         bool connected=!s.time.empty();
         bool lock=busy&&!quietRefresh;
         enabled(Refresh,!lock);enabled(Export,connected);
@@ -489,6 +498,7 @@ struct App{
         smsControls();voiceControls();optimizerControls();peopleControls();priorityControls();guideControls();
     }
     void page(int id){
+        if(id!=Options)credits=false;
         if(testOpen&&id!=Voice)leaveTest();
         if(id!=Overview&&guide){rememberGuide();guide=false;}
         if(tab==id&&id!=Overview&&initialized)return;

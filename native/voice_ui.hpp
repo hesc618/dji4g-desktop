@@ -41,16 +41,20 @@ void App::voiceControls(){
     testControls();
     bool idle=currentCall.status<0,active=currentCall.status==0;
     bool usable=(!busy||quietRefresh)&&!quitting;
-    enabled(Dial,usable&&idle&&s.ready);
+    enabled(Dial,usable&&idle&&s.ready&&!route.preparing()&&!route.enableOnceReady);
     enabled(Answer,usable&&currentCall.status==4);
     enabled(Hang,usable&&!idle);
     enabled(Mute,bridge!=nullptr);
     enabled(AttachAudio,usable&&active&&hostAudio&&!route.attaching);
     const bool phone=tab==Voice&&!testOpen,basic=phone&&!voiceAdvanced;
-    bool needsHelp=basic&&idle&&hostAudio&&!route.running()&&!route.scheduledStart&&
-        (route.missingTools()||route.state==11||route.state==12||route.state==10||route.state==17);
+    bool setup=pc.voice()&&ports.usb()&&route.missingPackages();
+    bool needsHelp=basic&&idle&&hostAudio&&(route.preparing()||(!route.running()&&!route.scheduledStart&&
+        !route.enableOnceReady&&(route.missingPackages()||route.state==11||route.state==10||route.state==17)));
     visible(RouteHelp,phone);visible(AudioCheck,phone&&!needsHelp);
     visible(VoiceGuide,needsHelp);
+    set(VoiceGuide,route.preparing()?(route.download.cancelled()?L"正在取消…":L"取消下载"):
+        setup?(route.setupError()?L"重新启用通话":L"一键启用通话"):L"使用引导");
+    enabled(VoiceGuide,!testing&&!quitting&&!route.download.cancelled());
     for(int id:{Mic,Speaker})visible(id,basic&&hostAudio);
     for(int id:{Mute,AttachAudio})visible(id,basic&&active&&hostAudio);
     for(int id:{Route,VoiceGain,VoiceAuto,VoiceInspect,VoiceReset,VoiceImport,VoiceStop})
@@ -67,7 +71,7 @@ void App::voiceControls(){
     enabled(VoiceStop,change&&route.state!=20);
     set(AudioCheck,voiceAdvanced?L"重新检测":L"刷新设备");
     set(AttachAudio,route.attaching?L"正在接入…":bridge?L"断开音频":hostAudio?L"接入音频":L"外部接管");
-    enabled(Route,!bridge&&!route.attaching);
+    enabled(Route,!bridge&&!route.attaching&&!route.preparing()&&!route.enableOnceReady);
     enabled(Mic,!bridge&&!route.attaching&&hostAudio&&!ports.mic.empty());
     enabled(Speaker,!bridge&&!route.attaching&&hostAudio&&!ports.play.empty());
     enabled(AudioCheck,!bridge&&!route.attaching&&!route.running());
@@ -112,6 +116,11 @@ void App::voicePage(Canvas c){
     if(currentCall.status==0&&hostAudio){
         c.text(soundInfo,619,460,324,30,13,accent);
         c.text(soundDetail,619,489,326,26,12,muted);
+    }else if(hostAudio&&pc.voice()&&ports.usb()&&(route.preparing()||route.missingPackages())){
+        c.fill(618,386,322,114,bg,12);
+        c.text(route.preparing()?L"正在准备通话":L"按需启用电脑音频",634,398,292,30,14,ink,600);
+        c.text(L"启用时从 GitHub 补齐缺件，约 13 MiB。",634,431,293,24,12,muted);
+        c.text(L"需 ADB 授权，自动连接语音可能短暂断网。",634,458,293,24,12,muted);
     }else{
         c.fill(618,386,322,114,bg,12);
         c.text(!hostAudio?L"本应用不采集声音":!lastAudio.empty()?L"最近一次通话":ready?L"音频准备完成":L"通话准备",634,398,292,30,14,ink,600);
@@ -151,6 +160,10 @@ void App::voiceMeter(){
     auto r=rc(615,457,330,60);InvalidateRect(window,&r,FALSE);
 }
 void App::callState(Call c){
+    if(c.status>=0&&(route.preparing()||route.enableOnceReady)){
+        route.cancelSetup();
+        if(!route.automatic&&!route.running())route.state=27;
+    }
     bool replaced=c.status>=0&&currentCall.status>=0&&!sameParty(currentCall,c);
     bool ring=c.ringing()&&(!currentCall.ringing()||replaced);
     bool connect=c.status==0&&(currentCall.status!=0||replaced);
@@ -220,6 +233,7 @@ void App::voiceAction(int id,int){
     Job j;
     switch(id){
         case Dial:{
+            if(route.preparing()||route.enableOnceReady)return;
             W number=get(CallNum);
             dialCommand(number);
             modal=true;
@@ -244,7 +258,7 @@ void App::voiceAction(int id,int){
             soundInfo=!hostAudio?L"外部应用接管，电脑端未采集":currentCall.status==0?L"点击「接入音频」使用所选设备":L"通话接通后才打开音频设备";
             voiceControls();redraw();return;
         case AudioCheck:
-            findDevices();route.retries=0;scheduleRoute(100);voiceControls();redraw();return;
+            findDevices();route.retries=0;route.inspectOnce=true;scheduleRoute(100);voiceControls();redraw();return;
         case AttachAudio:
             if(busy||currentCall.status!=0||!hostAudio||route.attaching)return;
             if(bridge){++callId;releaseSound(true);soundInfo=L"已断开电脑音频，可更换设备后重新接入";voiceControls();redraw();return;}

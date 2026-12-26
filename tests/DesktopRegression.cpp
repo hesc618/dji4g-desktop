@@ -6,7 +6,7 @@
 #include <set>
 #include <cstdio>
 namespace qa {
-int errors=0,checks=0,menus=0,dialogs=0,shellCalls=0,trayCalls=0;
+int errors=0,checks=0,menus=0,dialogs=0,shellCalls=0,referenceClicks=0,trayCalls=0;
 int choose=0,answer=IDCANCEL;
 vector<W> menu;
 int checked=-1;
@@ -34,7 +34,13 @@ LSTATUS noPriority(HKEY,LPCSTR,LPCSTR,DWORD,LPDWORD,PVOID,LPDWORD){return ERROR_
 LSTATUS noPersist(HKEY,LPCWSTR,LPCWSTR,DWORD,LPCVOID,DWORD){return ERROR_SUCCESS;}
 BOOL noNotifications(DWORD,PNOTIFYICONDATAW data){++trayCalls;notification=data->szInfo;return TRUE;}
 int noDialog(HWND,LPCWSTR,LPCWSTR,UINT){++dialogs;auto r=answer;answer=IDCANCEL;return r;}
-HINSTANCE noShell(HWND,LPCWSTR,LPCWSTR,LPCWSTR,LPCWSTR,INT){++shellCalls;return (HINSTANCE)42;}
+HINSTANCE noShell(HWND,LPCWSTR,LPCWSTR target,LPCWSTR,LPCWSTR,INT){
+    wchar_t path[32768]{};GetModuleFileNameW(nullptr,path,32768);
+    W local(path);local.resize(local.find_last_of(L"\\")+1);
+    if(target&&W(target)==local+L"ThirdPartyNotices.txt")++referenceClicks;
+    else ++shellCalls;
+    return (HINSTANCE)42;
+}
 int menuResult(HMENU h){
     ++menus;menu.clear();checked=-1;
     for(int i=0;i<GetMenuItemCount(h);++i){
@@ -229,12 +235,65 @@ struct Window {
         usb.vendor=true;usb.roots=2;ok(usb.state()==DS::Multiple,"refuse multiple devices");
         usb.roots=1;usb.unbound=false;ok(usb.state()==DS::InUse,"no existing driver overwrite");
         usb.winusb=usb.adbDriver=true;ok(usb.state()==DS::Ready,"already installed");
-        a.pc=usb;page(Overview);click(Guide);verifyLayout();
-        ok(a.guide&&visible(GuideDone)&&visible(GuideTest)&&!visible(GuideTools),"inline guide");
+        a.pc=usb;a.ports.source=a.ports.sink=1;
+        page(Overview);click(Guide);verifyLayout();
+        ok(a.guide&&visible(GuideDone)&&visible(GuideTest)&&visible(GuideTools),"inline guide");
+        ok(!a.route.automatic&&!a.route.mayProbe()&&a.route.dormant()&&!a.route.running(),"first run stays offline");
+        ok(a.get(GuidePhone)==L"一键启用通话","explicit audio opt-in");
+        a.route.live=true;
+        a.scheduleRoute(10);a.routeTimer();
+        ok(!a.route.running()&&!a.route.automatic&&!a.route.probeDue,"default timer neither probes nor downloads");
+        a.route.live=false;
+        a.finishVoiceSetup(0,usb);
+        ok(!a.route.automatic,"a ready cache is not an opt-in");
+        for(int status:{11,12,13,14,16,19,20,24,25,26,27}){
+            a.route.enableOnceReady=true;
+            a.finishVoiceSetup(status,usb);
+            ok(!a.route.automatic&&!a.route.enableOnceReady,"failed or external route cannot enable automatic voice");
+        }
+        a.route.enableOnceReady=true;
+        auto different=usb;++different.arrival;
+        a.finishVoiceSetup(10,different);KillTimer(h,8);
+        ok(!a.route.automatic&&!a.route.enableOnceReady&&a.route.state==11,"arrival change prevents pending setup");
+        a.route.enableOnceReady=true;
+        a.callState({4,L"",true});
+        a.finishVoiceSetup(10,usb);
+        ok(!a.route.enableOnceReady&&!a.route.automatic,"incoming call cancels pending opt-in");
+        a.callState({});
+        for(int status:{10,0}){
+            a.route.enableOnceReady=true;
+            a.finishVoiceSetup(status,usb);
+            ok(a.route.automatic&&!a.route.enableOnceReady&&!a.route.running(),"same authorized module enables automatic voice once");
+            a.setVoiceAuto(false);
+        }
+        a.route.state=-1;a.controls();
+        click(GuideTools);ok(menu.size()==3&&!a.route.running()&&!a.route.automatic,"manual fallback can be dismissed");
+        click(GuidePhone);ok(!a.route.live&&!a.route.running()&&!a.route.automatic,"isolated UI cannot activate voice");
+        W id;
+        ok(a.route.download.create(id)&&id.size()==32,"private progress mapping");
+        if(a.route.download.data){
+            auto& r=a.route;
+            r.active=RouteOp::Prepare;r.enableOnceReady=true;
+            r.download.data[0]=145;a.controls();verifyLayout();
+            ok(r.detail().find(L"45%")!=W::npos&&!visible(GuideTools)&&a.get(GuidePhone)==L"取消下载","download progress");
+            r.download.data[0]=382;ok(r.detail().find(L"82%")!=W::npos,"voice progress");
+            page(Voice);verifyLayout();
+            ok(visible(VoiceGuide)&&!enabled(Dial)&&!visible(AudioCheck),"no dial during setup");
+            click(VoiceGuide);
+            ok(r.download.cancelled()&&!r.enableOnceReady&&!r.automatic&&!enabled(VoiceGuide),"cancel never enables automatic startup");
+            ok(r.finish()==27&&!r.download.data&&!r.running(),"cancel wins race with completion");
+            r.state=27;a.controls();verifyLayout();
+            ok(visible(VoiceGuide)&&a.get(VoiceGuide)==L"重新启用通话","cancel has a retry button");
+            page(Overview);click(Guide);
+        }
+        for(int status:{12,19,23,24,25,26,27}){
+            a.route.state=status;a.guideControls();verifyLayout();
+            ok(visible(GuideTools)&&enabled(GuidePhone)&&!a.route.mayProbe(),"fallback stays local until user clicks");
+        }
         a.route.state=19;a.guideControls();verifyLayout();ok(visible(GuideTools),"missing tools help");
         click(GuideDone);ok(!a.guide&&visible(Guide)&&!visible(GuidePhone),"guide dismissal");
         click(Guide);click(GuideTest);ok(a.tab==Voice&&a.testOpen&&!a.guide,"guided audio check");
-        click(DeviceTests);a.route.state=-1;
+        click(DeviceTests);a.route.state=10;a.route.automatic=true;
         // The guided device test refreshes endpoint choices. Restore the
         // synthetic pair even on a CI host with no local audio hardware.
         a.items[Mic]={L"USB & Microphone",L"Headset"};a.items[Speaker]={L"扬声器",L"耳机"};
@@ -242,6 +301,10 @@ struct Window {
         for(int id:{Overview,Network,Air,Diagnostics,People,Options,Voice,Sms,Optimize}){
             page(id);verifyLayout();
         }
+        page(Options);auto beforeLinks=referenceClicks;click(Credits);verifyLayout();
+        ok(visible(SourceLinks)&&!visible(ExitApp)&&!visible(Launch)&&referenceClicks==beforeLinks,"attribution is offline");
+        click(SourceLinks);ok(referenceClicks==beforeLinks+1,"reference list uses the local installed notice only on click");
+        click(Credits);verifyLayout();ok(!visible(SourceLinks)&&visible(ExitApp),"close attribution");
         page(Air);click(Priority);verifyLayout();
         ok(!visible(PickCell)&&!visible(FirstBand+3)&&visible(Queue),"priority subpage");
         selectRow(Queue,1);click(RaiseAim);ok(a.priorities.front().f==1350,"move up");
@@ -459,7 +522,7 @@ struct Window {
         SendMessageW(h,wmAudioError,42,2);ok(!a.bridge&&a.soundInfo.find(L"下行")!=W::npos,"one-direction audio failure explained");
         // Only a synthetic wait is active. There is no child process, worker,
         // real call, audio device or external helper in this test.
-        a.route.live=true;a.route.active=RouteOp::Renew;a.route.state=0;
+        a.route.live=true;a.route.automatic=true;a.route.active=RouteOp::Renew;a.route.state=0;
         a.bridge=make_unique<VoiceBridge>();a.bridge->path=1;a.micMuted=true;a.bridge->mute=true;
         auto& rx=a.bridge->down;rx.frames=300;rx.maximum=1;rx.completed=292;
         a.voiceMeter();
